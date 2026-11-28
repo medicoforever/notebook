@@ -3,11 +3,13 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  Key,
   Plus,
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import type { Notebook } from '../types/notebook';
+import { ModelSelector } from './ModelSelector';
 
 interface TopBarProps {
   notebooks: Notebook[];
@@ -18,6 +20,9 @@ interface TopBarProps {
   onDeleteNotebook: (id: string) => void;
   onOpenConfigureChat: () => void;
   hasCustomInstructions: boolean;
+  apiKeyCount: number;
+  onOpenApiKeyModal: () => void;
+  onModelChanged?: (modelId: string) => void;
 }
 
 export function TopBar({
@@ -29,6 +34,9 @@ export function TopBar({
   onDeleteNotebook,
   onOpenConfigureChat,
   hasCustomInstructions,
+  apiKeyCount,
+  onOpenApiKeyModal,
+  onModelChanged,
 }: TopBarProps) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState(activeNotebook.title);
@@ -219,8 +227,34 @@ export function TopBar({
         </div>
       </div>
 
-      {/* Zone 2 & 3: Quiet secondary action + Primary CTA */}
-      <div className="flex items-center gap-3 shrink-0">
+      {/* Zone 2 & 3: Model Selector, API Keys, Custom instructions & New notebook */}
+      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+        <ModelSelector onModelChanged={onModelChanged} />
+
+        {apiKeyCount === 0 ? (
+          <button
+            type="button"
+            onClick={onOpenApiKeyModal}
+            className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100 transition-colors shadow-xs animate-pulse focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+          >
+            <Key className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            <span className="hidden sm:inline">Add Gemini Key</span>
+            <span className="sm:hidden">Add Key</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={onOpenApiKeyModal}
+            title={`${apiKeyCount} Gemini API key${apiKeyCount > 1 ? 's' : ''} configured. Click to manage or add keys.`}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 transition-colors shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+          >
+            <Key className="w-3.5 h-3.5 text-[#1A73E8] shrink-0" />
+            <span>
+              {apiKeyCount} {apiKeyCount === 1 ? 'Key' : 'Keys'}
+            </span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onCreateNotebook}

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, Check, X } from 'lucide-react';
+import { AlertCircle, Check, Sparkles, X } from 'lucide-react';
 import type {
   CustomInstructionsConfig,
   GoalPreset,
@@ -9,6 +9,7 @@ import {
   MAX_CUSTOM_INSTRUCTIONS_LENGTH,
   validateCustomInstructions,
 } from '../utils/promptBuilder';
+import { ModelSelector } from './ModelSelector';
 
 interface ConfigureChatModalProps {
   isOpen: boolean;
@@ -252,6 +253,22 @@ export function ConfigureChatModal({
               </div>
             )}
           </fieldset>
+
+          {/* Section: Gemini Model Selection */}
+          <div className="space-y-2 p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#1A73E8]" />
+                  Gemini Reasoning Model
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Select the model used for answering and synthesis (RAG retrieval uses dedicated embedding model).
+                </p>
+              </div>
+              <ModelSelector />
+            </div>
+          </div>
 
           {/* Section 2: Response Length */}
           <fieldset className="space-y-3">

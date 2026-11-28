@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AddSourceModal } from './components/AddSourceModal';
+import { ApiKeyModal } from './components/ApiKeyModal';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfigureChatModal } from './components/ConfigureChatModal';
 import { SourcesPanel } from './components/SourcesPanel';
@@ -14,6 +15,12 @@ import type {
   Source,
 } from './types/notebook';
 import { loadNotebookState, saveNotebookState } from './utils/storage';
+import { getStoredApiKeys } from './services/geminiKeyManager';
+import {
+  generateNotebookSummaryClient,
+  generateSourceGuideClient,
+  queryGroundedChatClient,
+} from './services/geminiClient';
 
 export default function App() {
   const initialState = useMemo(() => loadNotebookState(), []);
@@ -26,6 +33,8 @@ export default function App() {
   const [citationFocus, setCitationFocus] = useState<ActiveCitationFocus | null>(null);
   const [isAddSourceOpen, setIsAddSourceOpen] = useState(false);
   const [isConfigureChatOpen, setIsConfigureChatOpen] = useState(false);
+  const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
+  const [apiKeyCount, setApiKeyCount] = useState(() => getStoredApiKeys().length);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [mobileView, setMobileView] = useState<'sources' | 'chat'>('chat');
   const [isSending, setIsSending] = useState(false);
@@ -59,16 +68,7 @@ export default function App() {
 
       setIsSummarizing(true);
       try {
-        const res = await fetch('/api/notebook/summarize', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sources: selected }),
-        });
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          summary?: string;
-          suggestedQuestions?: string[];
-        };
+        const data = await generateNotebookSummaryClient(selected);
         if (data.summary) {
           setNotebooks((prev) =>
             prev.map((nb) =>
@@ -100,16 +100,7 @@ export default function App() {
       if (source.sourceGuide) return;
       setLoadingSourceGuideId(source.id);
       try {
-        const res = await fetch('/api/sources/guide', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source }),
-        });
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          summary?: string;
-          keyTopics?: string[];
-        };
+        const data = await generateSourceGuideClient(source);
         if (data.summary) {
           setNotebooks((prev) =>
             prev.map((nb) =>
@@ -270,44 +261,12 @@ export default function App() {
         .slice(-8)
         .map((m) => ({ role: m.role, content: m.content }));
 
-      const res = await fetch('/api/notebook/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question,
-          sources: selectedSources,
-          customInstructions: activeNotebook.customInstructions,
-          history: historyPayload,
-        }),
+      const data = await queryGroundedChatClient({
+        question,
+        sources: selectedSources,
+        customInstructions: activeNotebook.customInstructions,
+        history: historyPayload,
       });
-
-      const data = (await res.json()) as {
-        answer?: string;
-        citations?: Citation[];
-        insufficientContext?: boolean;
-        usedSourceCount?: number;
-        retrievalMode?: 'long-context' | 'hybrid-rag';
-        passagesUsed?: number;
-        totalPassages?: number;
-        error?: string;
-      };
-
-      if (!res.ok) {
-        const errorMsg: ChatMessage = {
-          id: `msg-err-${Date.now()}`,
-          role: 'assistant',
-          content: '',
-          error:
-            data.error ||
-            'Failed to get an answer from Gemini. Please check your configuration and retry.',
-          createdAt: new Date().toISOString(),
-        };
-        updateActiveNotebook((nb) => ({
-          ...nb,
-          messages: [...nb.messages, errorMsg],
-        }));
-        return;
-      }
 
       const assistantMsg: ChatMessage = {
         id: `msg-ast-${Date.now()}`,
@@ -334,7 +293,7 @@ export default function App() {
         error:
           err instanceof Error
             ? err.message
-            : 'Network error while reaching the notebook backend.',
+            : 'Error while getting an answer from Gemini.',
         createdAt: new Date().toISOString(),
       };
       updateActiveNotebook((nb) => ({
@@ -418,6 +377,8 @@ export default function App() {
         onDeleteNotebook={handleDeleteNotebook}
         onOpenConfigureChat={() => setIsConfigureChatOpen(true)}
         hasCustomInstructions={hasCustomInstructions}
+        apiKeyCount={apiKeyCount}
+        onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
       />
 
       {/* Mobile Tab Switcher (hidden on desktop) */}
@@ -503,6 +464,8 @@ export default function App() {
             onRefreshSummary={() =>
               void refreshNotebookSummary(activeNotebook.id, activeNotebook.sources)
             }
+            apiKeyCount={apiKeyCount}
+            onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
           />
         </div>
       </div>
@@ -518,6 +481,12 @@ export default function App() {
         config={activeNotebook.customInstructions}
         onClose={() => setIsConfigureChatOpen(false)}
         onSave={handleSaveCustomInstructions}
+      />
+
+      <ApiKeyModal
+        isOpen={isApiKeyModalOpen}
+        onClose={() => setIsApiKeyModalOpen(false)}
+        onKeysChanged={() => setApiKeyCount(getStoredApiKeys().length)}
       />
     </div>
   );

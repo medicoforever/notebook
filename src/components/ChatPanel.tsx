@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Copy,
   FilePlus2,
+  Key,
   PanelLeftOpen,
   RotateCcw,
   SlidersHorizontal,
@@ -33,6 +34,8 @@ interface ChatPanelProps {
   onOpenAddSource: () => void;
   onSelectCitation: (citation: Citation) => void;
   onRefreshSummary: () => void;
+  apiKeyCount?: number;
+  onOpenApiKeyModal?: () => void;
 }
 
 function getInstructionsSummaryLabel(config: CustomInstructionsConfig): string {
@@ -210,6 +213,8 @@ export function ChatPanel({
   onOpenAddSource,
   onSelectCitation,
   onRefreshSummary,
+  apiKeyCount = 0,
+  onOpenApiKeyModal,
 }: ChatPanelProps) {
   const [input, setInput] = useState('');
   const scrollEndRef = useRef<HTMLDivElement>(null);
@@ -236,6 +241,10 @@ export function ChatPanel({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (apiKeyCount === 0 && onOpenApiKeyModal) {
+      onOpenApiKeyModal();
+      return;
+    }
     const trimmed = input.trim();
     if (!trimmed || isSending || selectedCount === 0) return;
     setInput('');
@@ -456,6 +465,24 @@ export function ChatPanel({
           {/* Grounded Chat Input Composer */}
           <div className="px-5 sm:px-8 pt-3 pb-4 border-t border-slate-100 bg-white shrink-0">
             <div className="max-w-3xl mx-auto">
+              {apiKeyCount === 0 && (
+                <div className="mb-3 p-3 rounded-xl bg-amber-50 border border-amber-200/90 text-xs text-amber-900 flex items-center justify-between gap-3 shadow-xs">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Key className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>
+                      <strong>Gemini API Key Required:</strong> Configure your key(s) to query and summarize your sources.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenApiKeyModal}
+                    className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-medium text-xs whitespace-nowrap shadow-xs transition-colors"
+                  >
+                    Insert Key
+                  </button>
+                </div>
+              )}
+
               <form
                 onSubmit={handleSubmit}
                 className="rounded-2xl border border-slate-300 bg-white focus-within:border-[#1A73E8] focus-within:ring-2 focus-within:ring-[#1A73E8]/15 transition-all"

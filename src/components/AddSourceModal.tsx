@@ -10,6 +10,7 @@ import {
 import type { Source } from '../types/notebook';
 import { createSourceRecord } from '../data/seedNotebooks';
 import { validatePublicHttpUrl } from '../utils/urlValidation';
+import { extractPdfTextClient, fetchUrlContentClient } from '../services/geminiClient';
 
 type AddSourceTab = 'upload' | 'url' | 'text';
 
@@ -93,19 +94,7 @@ export function AddSourceModal({
 
         if (lowerName.endsWith('.pdf')) {
           const base64Data = await readFileAsBase64(file);
-          const res = await fetch('/api/sources/extract-pdf', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ fileName: file.name, base64Data }),
-          });
-          const data = (await res.json()) as {
-            title?: string;
-            content?: string;
-            error?: string;
-          };
-          if (!res.ok) {
-            throw new Error(data.error || `Failed to extract text from ${file.name}.`);
-          }
+          const data = await extractPdfTextClient(file.name, base64Data);
           created.push(
             createSourceRecord({
               title: data.title || file.name.replace(/\.pdf$/i, ''),
@@ -162,20 +151,7 @@ export function AddSourceModal({
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/sources/fetch-url', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: check.url.toString() }),
-      });
-      const data = (await res.json()) as {
-        title?: string;
-        content?: string;
-        url?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not fetch website content.');
-      }
+      const data = await fetchUrlContentClient(check.url.toString());
 
       const source = createSourceRecord({
         title: data.title || check.url.hostname,
