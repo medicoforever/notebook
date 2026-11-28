@@ -4,6 +4,7 @@ import type {
   RetrievalMode,
   Source,
 } from '../types/notebook';
+import { extractText } from 'unpdf';
 import {
   buildGroundedSystemInstruction,
   buildSourceContextBlock,
@@ -162,6 +163,19 @@ async function callGeminiGenerate(
   }
 
   return json;
+}
+
+/**
+ * Extracts visible text from Gemini response parts, skipping internal thought traces.
+ */
+function extractResponseText(responseJson: any): string {
+  const parts = responseJson?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .filter((p: any) => !p.thought && typeof p.text === 'string')
+    .map((p: any) => p.text)
+    .join('\n')
+    .trim();
 }
 
 /**
@@ -395,10 +409,9 @@ export async function queryGroundedChatClient(params: {
     return await callGeminiGenerate(key, modelToUse, requestPayload);
   });
 
-  const rawCandidateText =
-    responseJson.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const rawCandidateText = extractResponseText(responseJson);
 
-  if (!rawCandidateText.trim()) {
+  if (!rawCandidateText) {
     throw new Error('Gemini returned an empty answer. Please try asking again.');
   }
 
@@ -485,7 +498,7 @@ export async function generateSourceGuideClient(source: Source): Promise<{
     return await callGeminiGenerate(key, modelToUse, payload);
   });
 
-  const rawText = responseJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  const rawText = extractResponseText(responseJson) || '{}';
   const parsed = JSON.parse(rawText);
 
   return {
@@ -555,7 +568,7 @@ export async function generateNotebookSummaryClient(sources: Source[]): Promise<
     return await callGeminiGenerate(key, modelToUse, payload);
   });
 
-  const rawText = responseJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  const rawText = extractResponseText(responseJson) || '{}';
   const parsed = JSON.parse(rawText);
 
   return {
@@ -567,39 +580,57 @@ export async function generateNotebookSummaryClient(sources: Source[]): Promise<
 }
 
 /**
- * Extracts text from PDF using Gemini native multimodal inlineData.
+ * Extracts text from PDF locally using unpdf first, falling back to Gemini native multimodal OCR for scanned PDFs.
  */
 export async function extractPdfTextClient(
   fileName: string,
+  arrayBuffer: ArrayBuffer,
   base64Data: string
 ): Promise<{ title: string; content: string }> {
-  const modelToUse = getSelectedModel();
+  let extractedText = '';
 
-  const payload = {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            inlineData: {
-              mimeType: 'application/pdf',
-              data: base64Data,
+  try {
+    const result = await extractText(new Uint8Array(arrayBuffer), { mergePages: false });
+    const pages = Array.isArray(result.text) ? result.text : [String(result.text ?? '')];
+    extractedText = pages
+      .map((pageText, idx) => {
+        const cleaned = pageText.trim();
+        return cleaned ? `[Page ${idx + 1}]\n${cleaned}` : '';
+      })
+      .filter(Boolean)
+      .join('\n\n');
+  } catch (err) {
+    console.warn('[PDF] Local unpdf extraction failed, falling back to Gemini OCR:', err);
+  }
+
+  if (extractedText.replace(/\s+/g, '').length < 40) {
+    const modelToUse = getSelectedModel();
+
+    const payload = {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType: 'application/pdf',
+                data: base64Data,
+              },
             },
-          },
-          {
-            text: 'Extract all readable text from this PDF document verbatim, preserving paragraph breaks, section headings, and table text. Do not summarize or add commentary.',
-          },
-        ],
-      },
-    ],
-  };
+            {
+              text: 'Extract all readable text from this PDF document verbatim, preserving paragraph breaks, section headings, and table text. Do not summarize or add commentary.',
+            },
+          ],
+        },
+      ],
+    };
 
-  const responseJson = await executeWithKeyRotation(async (key) => {
-    return await callGeminiGenerate(key, modelToUse, payload);
-  });
+    const responseJson = await executeWithKeyRotation(async (key) => {
+      return await callGeminiGenerate(key, modelToUse, payload);
+    });
 
-  const extractedText =
-    responseJson.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+    extractedText = extractResponseText(responseJson);
+  }
 
   if (!extractedText) {
     throw new Error('No readable text could be extracted from this PDF.');
@@ -727,8 +758,7 @@ export async function fetchUrlContentClient(
       return await callGeminiGenerate(key, modelToUse, payload);
     });
 
-    const geminiText =
-      responseJson.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+    const geminiText = extractResponseText(responseJson);
 
     if (geminiText.length > 50) {
       const titleMatch = geminiText.match(/^TITLE:\s*(.+)\n+/i);

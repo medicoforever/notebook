@@ -92,9 +92,12 @@ export function AddSourceModal({
           throw new Error(`"${file.name}" exceeds the 15 MB file size limit.`);
         }
 
-        if (lowerName.endsWith('.pdf')) {
-          const base64Data = await readFileAsBase64(file);
-          const data = await extractPdfTextClient(file.name, base64Data);
+        if (lowerName.endsWith('.pdf') || file.type === 'application/pdf') {
+          const [arrayBuffer, base64Data] = await Promise.all([
+            file.arrayBuffer(),
+            readFileAsBase64(file),
+          ]);
+          const data = await extractPdfTextClient(file.name, arrayBuffer, base64Data);
           created.push(
             createSourceRecord({
               title: data.title || file.name.replace(/\.pdf$/i, ''),
