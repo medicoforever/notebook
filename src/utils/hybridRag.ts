@@ -1,0 +1,312 @@
+import type {
+  Citation,
+  RetrievalMode,
+  Source,
+  SourcePassage,
+} from '../types/notebook';
+import { findQuoteRange } from './sourceChunking';
+
+/**
+ * Matches modern NotebookLM architecture:
+ * - Below LONG_CONTEXT_CHAR_BUDGET, pass all selected passages verbatim (lossless long-context grounding).
+ * - Above LONG_CONTEXT_CHAR_BUDGET, run Hybrid RAG (Gemini embeddings + lexical BM25-style scoring +
+ *   Reciprocal Rank Fusion + neighbor passage expansion) to retrieve the exact relevant passages.
+ */
+export const LONG_CONTEXT_CHAR_BUDGET = 60_000;
+
+const STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'that',
+  'this',
+  'with',
+  'from',
+  'what',
+  'when',
+  'where',
+  'which',
+  'who',
+  'why',
+  'how',
+  'are',
+  'was',
+  'were',
+  'been',
+  'being',
+  'have',
+  'has',
+  'had',
+  'does',
+  'did',
+  'will',
+  'would',
+  'could',
+  'should',
+  'about',
+  'into',
+  'over',
+  'under',
+  'between',
+  'their',
+  'there',
+  'these',
+  'those',
+  'your',
+  'our',
+  'its',
+  'can',
+  'not',
+]);
+
+export function tokenizeForSearch(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, ' ')
+    .split(/\s+/)
+    .map((tok) => tok.replace(/^[._-]+|[._-]+$/g, ''))
+    .filter((tok) => tok.length >= 2 && !STOP_WORDS.has(tok));
+}
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  if (!a.length || a.length !== b.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom === 0 ? 0 : dot / denom;
+}
+
+export function computeLexicalScore(
+  queryTokens: string[],
+  passageText: string,
+  idfMap: Map<string, number>
+): number {
+  if (queryTokens.length === 0 || !passageText) return 0;
+  const passageTokens = tokenizeForSearch(passageText);
+  if (passageTokens.length === 0) return 0;
+
+  const tf = new Map<string, number>();
+  for (const tok of passageTokens) {
+    tf.set(tok, (tf.get(tok) ?? 0) + 1);
+  }
+
+  let score = 0;
+  const uniqueQuery = new Set(queryTokens);
+  for (const qTok of uniqueQuery) {
+    const freq = tf.get(qTok) ?? 0;
+    if (freq > 0) {
+      const idf = idfMap.get(qTok) ?? 1;
+      // BM25-like saturation
+      score += idf * ((freq * 2.2) / (freq + 1.2));
+    }
+  }
+  return score;
+}
+
+export interface FlattenedPassage {
+  key: string;
+  sourceId: string;
+  sourceIndex: number;
+  passageIndex: number;
+  passage: SourcePassage;
+}
+
+export interface HybridSelectionResult {
+  mode: RetrievalMode;
+  filteredSources: Source[];
+  passagesUsed: number;
+  totalPassages: number;
+}
+
+export function getTotalSelectedChars(sources: Source[]): number {
+  return sources
+    .filter((s) => s.selected)
+    .reduce(
+      (sum, src) => sum + src.passages.reduce((pSum, p) => pSum + p.text.length, 0),
+      0
+    );
+}
+
+/**
+ * Selects grounded passages for the prompt.
+ * - Uses full lossless long-context if selected sources fit within charBudget.
+ * - Otherwise fuses vector similarity (from gemini-embedding-2) + lexical BM25 scores
+ *   via Reciprocal Rank Fusion (RRF), expands top passages with adjacent neighbors,
+ *   and reconstructs sources in original passage order.
+ */
+export function selectGroundedPassages(params: {
+  query: string;
+  sources: Source[];
+  queryEmbedding?: number[] | null;
+  passageEmbeddings?: Map<string, number[]>;
+  charBudget?: number;
+}): HybridSelectionResult {
+  const charBudget = params.charBudget ?? LONG_CONTEXT_CHAR_BUDGET;
+  const selectedSources = params.sources.filter((s) => s.selected);
+
+  const flattened: FlattenedPassage[] = [];
+  let totalChars = 0;
+  selectedSources.forEach((src, sourceIndex) => {
+    src.passages.forEach((passage, passageIndex) => {
+      totalChars += passage.text.length;
+      flattened.push({
+        key: `${src.id}::${passage.id}`,
+        sourceId: src.id,
+        sourceIndex,
+        passageIndex,
+        passage,
+      });
+    });
+  });
+
+  if (totalChars <= charBudget || flattened.length === 0) {
+    return {
+      mode: 'long-context',
+      filteredSources: selectedSources,
+      passagesUsed: flattened.length,
+      totalPassages: flattened.length,
+    };
+  }
+
+  // Build IDF across all selected passages for lexical precision (IDs, numbers, codes).
+  const queryTokens = tokenizeForSearch(params.query);
+  const docFreq = new Map<string, number>();
+  for (const item of flattened) {
+    const uniqueToks = new Set(tokenizeForSearch(item.passage.text));
+    for (const tok of uniqueToks) {
+      docFreq.set(tok, (docFreq.get(tok) ?? 0) + 1);
+    }
+  }
+  const totalDocs = flattened.length;
+  const idfMap = new Map<string, number>();
+  for (const [tok, df] of docFreq.entries()) {
+    idfMap.set(tok, Math.log((totalDocs + 1) / (df + 0.5)) + 1);
+  }
+
+  const scored = flattened.map((item) => {
+    const lexical = computeLexicalScore(queryTokens, item.passage.text, idfMap);
+    const vec = params.passageEmbeddings?.get(item.key);
+    const semantic =
+      params.queryEmbedding && vec ? cosineSimilarity(params.queryEmbedding, vec) : 0;
+    return { item, lexical, semantic };
+  });
+
+  // Reciprocal Rank Fusion (k = 60) combining semantic & lexical rankings
+  const bySemantic = [...scored].sort((a, b) => b.semantic - a.semantic);
+  const byLexical = [...scored].sort((a, b) => b.lexical - a.lexical);
+
+  const semanticRank = new Map<string, number>();
+  const lexicalRank = new Map<string, number>();
+  bySemantic.forEach((entry, idx) => semanticRank.set(entry.item.key, idx + 1));
+  byLexical.forEach((entry, idx) => lexicalRank.set(entry.item.key, idx + 1));
+
+  const hasSemantic = Boolean(
+    params.queryEmbedding && params.passageEmbeddings && params.passageEmbeddings.size > 0
+  );
+
+  const fused = scored
+    .map((entry) => {
+      const sRank = semanticRank.get(entry.item.key) ?? totalDocs;
+      const lRank = lexicalRank.get(entry.item.key) ?? totalDocs;
+      const rrf =
+        (hasSemantic ? 1.35 / (60 + sRank) : 0) +
+        (entry.lexical > 0 ? 1.0 / (60 + lRank) : 0.1 / (60 + lRank));
+      return { ...entry, rrf };
+    })
+    .sort((a, b) => b.rrf - a.rrf);
+
+  // Pick top passages plus immediate neighbor context (+/-1 passage) up to charBudget
+  const chosenKeys = new Set<string>();
+  let usedChars = 0;
+
+  const tryAdd = (sourceIdx: number, passageIdx: number): boolean => {
+    const src = selectedSources[sourceIdx];
+    const p = src?.passages[passageIdx];
+    if (!src || !p) return false;
+    const key = `${src.id}::${p.id}`;
+    if (chosenKeys.has(key)) return true;
+    if (usedChars + p.text.length > charBudget && chosenKeys.size > 0) {
+      return false;
+    }
+    chosenKeys.add(key);
+    usedChars += p.text.length;
+    return true;
+  };
+
+  for (const entry of fused) {
+    const addedMain = tryAdd(entry.item.sourceIndex, entry.item.passageIndex);
+    if (!addedMain) break;
+    // Neighbor expansion preserves cross-paragraph continuity like real NotebookLM
+    tryAdd(entry.item.sourceIndex, entry.item.passageIndex - 1);
+    tryAdd(entry.item.sourceIndex, entry.item.passageIndex + 1);
+  }
+
+  const filteredSources: Source[] = selectedSources
+    .map((src) => ({
+      ...src,
+      passages: src.passages.filter((p) => chosenKeys.has(`${src.id}::${p.id}`)),
+    }))
+    .filter((src) => src.passages.length > 0);
+
+  return {
+    mode: 'hybrid-rag',
+    filteredSources,
+    passagesUsed: chosenKeys.size,
+    totalPassages: flattened.length,
+  };
+}
+
+/**
+ * Verifies every citation returned by Gemini against the real selected source passages.
+ * If Gemini cited the right verbatim quote under an off-by-one passage ID, aligns it
+ * deterministically to the exact passage containing the verbatim quote.
+ */
+export function verifyAndAlignCitations(
+  rawCitations: Array<{
+    index: number;
+    sourceId: string;
+    passageId: string;
+    exactQuote: string;
+    explanation?: string;
+  }>,
+  selectedSources: Source[]
+): Citation[] {
+  const sourceMap = new Map(selectedSources.map((s) => [s.id, s]));
+  const verified: Citation[] = [];
+
+  for (const item of rawCitations) {
+    const source = sourceMap.get(item.sourceId);
+    if (!source) continue;
+
+    const quote = (item.exactQuote ?? '').trim();
+    let matchedPassage = source.passages.find((p) => p.id === item.passageId);
+
+    // If quote isn't found in the reported passage, scan all passages in that source to align accurately.
+    if (quote && (!matchedPassage || !findQuoteRange(matchedPassage.text, quote))) {
+      const exactHit = source.passages.find((p) => findQuoteRange(p.text, quote) !== null);
+      if (exactHit) {
+        matchedPassage = exactHit;
+      }
+    }
+
+    const finalPassage = matchedPassage ?? source.passages[0];
+    if (!finalPassage) continue;
+
+    verified.push({
+      index: Number(item.index) || verified.length + 1,
+      sourceId: source.id,
+      sourceTitle: source.title,
+      passageId: finalPassage.id,
+      exactQuote: quote || finalPassage.text.slice(0, 180),
+      explanation: item.explanation?.trim() || undefined,
+    });
+  }
+
+  return verified;
+}

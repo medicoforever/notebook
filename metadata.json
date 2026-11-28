@@ -1,0 +1,6 @@
+{
+  "name": "SourceNotebook",
+  "description": "A focused Gemini source-grounded notebook for adding sources, configuring custom instructions, and getting exact cited answers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

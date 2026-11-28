@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    color: #1f2329;
+    background-color: #f6f8fc;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+  }
+}
+
+/* Subtle custom scrollbars matching NotebookLM workspace panels */
+.notebook-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.25) transparent;
+}
+
+.notebook-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.notebook-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.notebook-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.25);
+  border-radius: 9999px;
+}
+
+.notebook-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(100, 116, 139, 0.45);
+}
+
+@keyframes passagePulse {
+  0% {
+    background-color: #fde68a;
+  }
+  100% {
+    background-color: #fef3c7;
+  }
+}
+
+.passage-highlight {
+  animation: passagePulse 1.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .passage-highlight {
+    animation: none;
+    background-color: #fef3c7;
+  }
+}
