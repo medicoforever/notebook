@@ -105,6 +105,10 @@ const STORAGE_KEYS = {
   THINKING_LEVEL: 'sourcenotebook_thinking_level_v1',
   RETRIEVAL_ENGINE: 'sourcenotebook_retrieval_engine_v1',
   AUTO_MODEL_FALLBACK: 'sourcenotebook_auto_model_fallback_v1',
+  FILE_SEARCH_CITATIONS: 'sourcenotebook_file_search_citations_v1',
+  STYLE_MODE_CITATIONS: 'sourcenotebook_style_mode_citations_v1',
+  VISUAL_PDF_ENABLED: 'sourcenotebook_visual_pdf_enabled_v1',
+  STREAMING_ENABLED: 'sourcenotebook_streaming_enabled_v1',
 };
 
 export function getStoredApiKeys(): ApiKeyRecord[] {
@@ -321,6 +325,57 @@ export function saveAutoModelFallback(enabled: boolean): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+function getBoolSetting(key: string, defaultValue: boolean): boolean {
+  try {
+    const val = window.localStorage.getItem(key);
+    if (val === 'true') return true;
+    if (val === 'false') return false;
+  } catch {
+    // Ignore storage errors
+  }
+  return defaultValue;
+}
+
+function saveBoolSetting(key: string, value: boolean): void {
+  try {
+    window.localStorage.setItem(key, value ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getFileSearchCitationsEnabled(): boolean {
+  return getBoolSetting(STORAGE_KEYS.FILE_SEARCH_CITATIONS, true);
+}
+
+export function saveFileSearchCitationsEnabled(enabled: boolean): void {
+  saveBoolSetting(STORAGE_KEYS.FILE_SEARCH_CITATIONS, enabled);
+}
+
+export function getStyleModeCitationsEnabled(): boolean {
+  return getBoolSetting(STORAGE_KEYS.STYLE_MODE_CITATIONS, false);
+}
+
+export function saveStyleModeCitationsEnabled(enabled: boolean): void {
+  saveBoolSetting(STORAGE_KEYS.STYLE_MODE_CITATIONS, enabled);
+}
+
+export function getVisualPdfEnabled(): boolean {
+  return getBoolSetting(STORAGE_KEYS.VISUAL_PDF_ENABLED, true);
+}
+
+export function saveVisualPdfEnabled(enabled: boolean): void {
+  saveBoolSetting(STORAGE_KEYS.VISUAL_PDF_ENABLED, enabled);
+}
+
+export function getStreamingEnabled(): boolean {
+  return getBoolSetting(STORAGE_KEYS.STREAMING_ENABLED, true);
+}
+
+export function saveStreamingEnabled(enabled: boolean): void {
+  saveBoolSetting(STORAGE_KEYS.STREAMING_ENABLED, enabled);
 }
 
 export function maskApiKey(key: string): string {

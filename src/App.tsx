@@ -15,6 +15,7 @@ import type {
   Source,
 } from './types/notebook';
 import {
+  deletePdfBlobFromIDB,
   loadNotebookState,
   loadNotebookStateAsync,
   saveNotebookState,
@@ -42,6 +43,7 @@ export default function App() {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [mobileView, setMobileView] = useState<'sources' | 'chat'>('chat');
   const [isSending, setIsSending] = useState(false);
+  const [streamingContent, setStreamingContent] = useState('');
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [loadingSourceGuideId, setLoadingSourceGuideId] = useState<string | null>(null);
   const [hasHydratedIdb, setHasHydratedIdb] = useState(false);
@@ -188,6 +190,14 @@ export default function App() {
 
   const handleDeleteNotebook = (id: string) => {
     if (notebooks.length <= 1) return;
+    const doomed = notebooks.find((n) => n.id === id);
+    if (doomed) {
+      for (const s of doomed.sources) {
+        if (s.type === 'pdf') {
+          void deletePdfBlobFromIDB(s.id);
+        }
+      }
+    }
     const remaining = notebooks.filter((n) => n.id !== id);
     setNotebooks(remaining);
     if (activeNotebookId === id) {
@@ -234,6 +244,7 @@ export default function App() {
   };
 
   const handleRemoveSource = (sourceId: string) => {
+    void deletePdfBlobFromIDB(sourceId);
     updateActiveNotebook((nb) => ({
       ...nb,
       sources: nb.sources.filter((s) => s.id !== sourceId),
@@ -277,6 +288,7 @@ export default function App() {
     if (selectedSources.length === 0) return;
 
     setIsSending(true);
+    setStreamingContent('');
     try {
       const historyPayload = priorMessages
         .filter((m) => !m.error)
@@ -288,6 +300,7 @@ export default function App() {
         sources: selectedSources,
         customInstructions: activeNotebook.customInstructions,
         history: historyPayload,
+        onStreamDelta: (partialText) => setStreamingContent(partialText),
       });
 
       const assistantMsg: ChatMessage = {
@@ -325,6 +338,7 @@ export default function App() {
       }));
     } finally {
       setIsSending(false);
+      setStreamingContent('');
     }
   };
 
@@ -475,6 +489,7 @@ export default function App() {
           <ChatPanel
             notebook={activeNotebook}
             isSending={isSending}
+            streamingContent={streamingContent}
             isSummarizing={isSummarizing}
             isSidebarCollapsed={isSidebarCollapsed}
             onExpandSidebar={() => setIsSidebarCollapsed(false)}

@@ -3,9 +3,10 @@ import { createSeedNotebooks } from '../data/seedNotebooks';
 
 const STORAGE_KEY = 'sourcenotebook_state_v1';
 const IDB_NAME = 'SourceNotebookDB';
-const IDB_VERSION = 2;
+const IDB_VERSION = 3;
 const IDB_STORE = 'state';
 const IDB_EMBEDDINGS_STORE = 'embeddings';
+const IDB_PDF_BLOBS_STORE = 'pdfBlobs';
 const IDB_KEY = 'notebook_state_v1';
 
 export interface PersistedState {
@@ -28,10 +29,69 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(IDB_EMBEDDINGS_STORE)) {
         db.createObjectStore(IDB_EMBEDDINGS_STORE);
       }
+      if (!db.objectStoreNames.contains(IDB_PDF_BLOBS_STORE)) {
+        db.createObjectStore(IDB_PDF_BLOBS_STORE);
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
   });
+}
+
+export async function savePdfBlobToIDB(
+  sourceId: string,
+  buffer: ArrayBuffer
+): Promise<void> {
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(IDB_PDF_BLOBS_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_PDF_BLOBS_STORE);
+      store.put(buffer.slice(0), sourceId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB write errors cleanly
+  }
+}
+
+export async function loadPdfBlobFromIDB(
+  sourceId: string
+): Promise<ArrayBuffer | null> {
+  try {
+    const db = await openDatabase();
+    return await new Promise<ArrayBuffer | null>((resolve) => {
+      const tx = db.transaction(IDB_PDF_BLOBS_STORE, 'readonly');
+      const store = tx.objectStore(IDB_PDF_BLOBS_STORE);
+      const req = store.get(sourceId);
+      req.onsuccess = () => {
+        if (req.result instanceof ArrayBuffer) {
+          resolve(req.result);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function deletePdfBlobFromIDB(sourceId: string): Promise<void> {
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(IDB_PDF_BLOBS_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_PDF_BLOBS_STORE);
+      store.delete(sourceId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB delete errors
+  }
 }
 
 export async function loadEmbeddingsBatchFromIDB(

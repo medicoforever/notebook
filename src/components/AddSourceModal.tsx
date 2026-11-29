@@ -11,6 +11,8 @@ import type { Source } from '../types/notebook';
 import { createSourceRecord } from '../data/seedNotebooks';
 import { validatePublicHttpUrl } from '../utils/urlValidation';
 import { extractPdfTextClient, fetchUrlContentClient } from '../services/geminiClient';
+import { getVisualPdfEnabled } from '../services/geminiKeyManager';
+import { savePdfBlobToIDB } from '../utils/storage';
 
 type AddSourceTab = 'upload' | 'url' | 'text';
 
@@ -98,15 +100,17 @@ export function AddSourceModal({
             readFileAsBase64(file),
           ]);
           const data = await extractPdfTextClient(file.name, arrayBuffer, base64Data);
-          created.push(
-            createSourceRecord({
-              title: data.title || file.name.replace(/\.pdf$/i, ''),
-              type: 'pdf',
-              content: data.content || '',
-              fileName: file.name,
-              customInstructions: uploadInstructions,
-            })
-          );
+          const pdfRecord = createSourceRecord({
+            title: data.title || file.name.replace(/\.pdf$/i, ''),
+            type: 'pdf',
+            content: data.content || '',
+            fileName: file.name,
+            customInstructions: uploadInstructions,
+          });
+          if (getVisualPdfEnabled()) {
+            await savePdfBlobToIDB(pdfRecord.id, arrayBuffer).catch(() => {});
+          }
+          created.push(pdfRecord);
         } else if (ACCEPTED_TEXT_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
           const rawText = await file.text();
           if (!rawText.trim()) {

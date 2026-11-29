@@ -12,10 +12,18 @@ import {
 import { ModelSelector } from './ModelSelector';
 import {
   getAutoModelFallback,
+  getFileSearchCitationsEnabled,
   getRetrievalEngine,
+  getStreamingEnabled,
+  getStyleModeCitationsEnabled,
+  getVisualPdfEnabled,
   RetrievalEngineOption,
   saveAutoModelFallback,
+  saveFileSearchCitationsEnabled,
   saveRetrievalEngine,
+  saveStreamingEnabled,
+  saveStyleModeCitationsEnabled,
+  saveVisualPdfEnabled,
 } from '../services/geminiKeyManager';
 
 interface ConfigureChatModalProps {
@@ -83,6 +91,14 @@ export function ConfigureChatModal({
     getRetrievalEngine()
   );
   const [autoFallback, setAutoFallback] = useState<boolean>(getAutoModelFallback());
+  const [streamingEnabled, setStreamingEnabled] = useState<boolean>(getStreamingEnabled());
+  const [fileSearchCitations, setFileSearchCitations] = useState<boolean>(
+    getFileSearchCitationsEnabled()
+  );
+  const [styleModeCitations, setStyleModeCitations] = useState<boolean>(
+    getStyleModeCitationsEnabled()
+  );
+  const [visualPdfEnabled, setVisualPdfEnabled] = useState<boolean>(getVisualPdfEnabled());
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -92,6 +108,10 @@ export function ConfigureChatModal({
     setResponseLength(config.responseLength);
     setRetrievalEngine(getRetrievalEngine());
     setAutoFallback(getAutoModelFallback());
+    setStreamingEnabled(getStreamingEnabled());
+    setFileSearchCitations(getFileSearchCitationsEnabled());
+    setStyleModeCitations(getStyleModeCitationsEnabled());
+    setVisualPdfEnabled(getVisualPdfEnabled());
     setError(null);
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -337,6 +357,68 @@ export function ConfigureChatModal({
                   Auto-fallback to healthy Flash models if selected model returns 503/429
                 </span>
               </label>
+
+              <div className="pt-2 border-t border-slate-200/70 space-y-1.5">
+                <p className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">
+                  Optional Experience Settings
+                </p>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={streamingEnabled}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setStreamingEnabled(next);
+                      saveStreamingEnabled(next);
+                    }}
+                    className="rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8]"
+                  />
+                  <span>Stream responses token-by-token live</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={fileSearchCitations}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setFileSearchCitations(next);
+                      saveFileSearchCitationsEnabled(next);
+                    }}
+                    className="rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8]"
+                  />
+                  <span>Clickable inline citations in Gemini File Search Mode</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={styleModeCitations}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setStyleModeCitations(next);
+                      saveStyleModeCitationsEnabled(next);
+                    }}
+                    className="rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8]"
+                  />
+                  <span>Include inline [1], [2] citations in Style / Drafting Mode</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={visualPdfEnabled}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setVisualPdfEnabled(next);
+                      saveVisualPdfEnabled(next);
+                    }}
+                    className="rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8]"
+                  />
+                  <span>Visual PDF page viewer &amp; page-level citation scroll</span>
+                </label>
+              </div>
             </div>
           </div>
 

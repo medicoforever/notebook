@@ -20,13 +20,17 @@ import {
   selectMultiFindingPassages,
   verifyAndAlignCitations,
 } from '../utils/hybridRag';
+import { findQuoteRange } from '../utils/sourceChunking';
 import {
   ApiKeyRecord,
   getAutoModelFallback,
+  getFileSearchCitationsEnabled,
   getRetrievalEngine,
   getStoredApiKeys,
   getSelectedModel,
   getSelectedThinkingLevel,
+  getStreamingEnabled,
+  getStyleModeCitationsEnabled,
   maskApiKey,
   pickRandomKey,
   RAG_EMBEDDING_MODEL,
@@ -204,6 +208,433 @@ function extractResponseText(responseJson: any): string {
     .map((p: any) => p.text)
     .join('\n')
     .trim();
+}
+
+/**
+ * Progressively decodes the JSON `"answer"` string field while streaming structured output.
+ */
+export function extractJsonAnswerFieldLive(rawPartialJson: string): string {
+  let i = 0;
+  const len = rawPartialJson.length;
+  let depth = 0;
+  let inString = false;
+  let escapeNext = false;
+
+  const readJsonString = (startQuoteIdx: number): { value: string; nextIdx: number; closed: boolean } => {
+    let out = '';
+    let idx = startQuoteIdx + 1;
+    while (idx < len) {
+      const ch = rawPartialJson[idx];
+      if (ch === '\\') {
+        if (idx + 1 >= len) {
+          return { value: out, nextIdx: len, closed: false };
+        }
+        const esc = rawPartialJson[idx + 1];
+        if (esc === '"') out += '"';
+        else if (esc === '\\') out += '\\';
+        else if (esc === '/') out += '/';
+        else if (esc === 'b') out += '\b';
+        else if (esc === 'f') out += '\f';
+        else if (esc === 'n') out += '\n';
+        else if (esc === 'r') out += '\r';
+        else if (esc === 't') out += '\t';
+        else if (esc === 'u') {
+          const hex = rawPartialJson.slice(idx + 2, idx + 6);
+          if (hex.length < 4) {
+            return { value: out, nextIdx: len, closed: false };
+          }
+          const code = parseInt(hex, 16);
+          if (!Number.isNaN(code)) {
+            out += String.fromCharCode(code);
+          }
+          idx += 4;
+        } else {
+          out += esc;
+        }
+        idx += 2;
+        continue;
+      }
+      if (ch === '"') {
+        return { value: out, nextIdx: idx + 1, closed: true };
+      }
+      out += ch;
+      idx += 1;
+    }
+    return { value: out, nextIdx: len, closed: false };
+  };
+
+  while (i < len) {
+    const ch = rawPartialJson[i];
+    if (inString) {
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (ch === '\\') {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '{' || ch === '[') {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      if (depth === 1) {
+        const keyResult = readJsonString(i);
+        i = keyResult.nextIdx;
+        if (!keyResult.closed) return '';
+        if (keyResult.value === 'answer') {
+          while (i < len && /\s/.test(rawPartialJson[i])) i += 1;
+          if (rawPartialJson[i] === ':') {
+            i += 1;
+            while (i < len && /\s/.test(rawPartialJson[i])) i += 1;
+            if (rawPartialJson[i] === '"') {
+              return readJsonString(i).value;
+            }
+          }
+        }
+        continue;
+      }
+      inString = true;
+    }
+    i += 1;
+  }
+  return '';
+}
+
+/**
+ * Low-level SSE streaming call to Gemini models.streamGenerateContent?alt=sse.
+ */
+async function callGeminiStream(
+  apiKey: string,
+  model: string,
+  body: Record<string, unknown>,
+  onTextDelta?: (accumulatedRawText: string) => void
+): Promise<any> {
+  const url = `${GEMINI_API_BASE}/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Client': 'sourcenotebook-web/1.0',
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    let json: any = {};
+    try {
+      json = await res.json();
+    } catch {
+      // ignore non-json body
+    }
+    const errorMsg =
+      json.error?.message ||
+      json.error?.status ||
+      `Gemini API HTTP ${res.status}: ${res.statusText}`;
+    const err = new Error(errorMsg) as GeminiApiError;
+    err.status = res.status;
+    err.details = json.error;
+    throw err;
+  }
+
+  if (!res.body) {
+    throw new Error('Streaming response body is unavailable.');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let accumulatedText = '';
+  let groundingChunks: any[] = [];
+  const groundingSupports: any[] = [];
+  const seenSupports = new Set<string>();
+
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return;
+    const payloadStr = trimmed.slice(5).trim();
+    if (!payloadStr || payloadStr === '[DONE]') return;
+
+    let chunk: any;
+    try {
+      chunk = JSON.parse(payloadStr);
+    } catch {
+      return;
+    }
+
+    if (chunk?.error) {
+      const err = new Error(chunk.error.message || 'Gemini stream error') as GeminiApiError;
+      err.status = chunk.error.code;
+      err.details = chunk.error;
+      throw err;
+    }
+
+    const parts = chunk?.candidates?.[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      let delta = '';
+      for (const p of parts) {
+        if (!p?.thought && typeof p?.text === 'string') {
+          delta += p.text;
+        }
+      }
+      if (delta) {
+        accumulatedText += delta;
+        onTextDelta?.(accumulatedText);
+      }
+    }
+
+    const gm = chunk?.candidates?.[0]?.groundingMetadata;
+    if (gm) {
+      if (Array.isArray(gm.groundingChunks) && gm.groundingChunks.length >= groundingChunks.length) {
+        groundingChunks = gm.groundingChunks;
+      }
+      if (Array.isArray(gm.groundingSupports)) {
+        for (const sup of gm.groundingSupports) {
+          const sig = `${sup?.segment?.startIndex ?? ''}-${sup?.segment?.endIndex ?? ''}-${(
+            sup?.groundingChunkIndices || []
+          ).join(',')}`;
+          if (!seenSupports.has(sig)) {
+            seenSupports.add(sig);
+            groundingSupports.push(sup);
+          }
+        }
+      }
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      processLine(line);
+    }
+  }
+  if (buffer.trim()) {
+    processLine(buffer);
+  }
+
+  return {
+    candidates: [
+      {
+        content: {
+          parts: [{ text: accumulatedText }],
+        },
+        ...(groundingChunks.length > 0 || groundingSupports.length > 0
+          ? { groundingMetadata: { groundingChunks, groundingSupports } }
+          : {}),
+      },
+    ],
+  };
+}
+
+/**
+ * Matches Gemini File Search `groundingMetadata` back to local `selectedSources`
+ * passages and injects clickable inline `[1]`, `[2]` citations.
+ */
+function buildCitationsFromGroundingMetadata(
+  rawText: string,
+  groundingMetadata: any,
+  selectedSources: Source[]
+): { answer: string; citations: Citation[] } {
+  const chunks: any[] = Array.isArray(groundingMetadata?.groundingChunks)
+    ? groundingMetadata.groundingChunks
+    : [];
+  const supports: any[] = Array.isArray(groundingMetadata?.groundingSupports)
+    ? groundingMetadata.groundingSupports
+    : [];
+
+  if (chunks.length === 0) {
+    return { answer: rawText, citations: [] };
+  }
+
+  const findBestPassageForChunk = (chunk: any): Citation | null => {
+    const rc = chunk?.retrievedContext;
+    const chunkText = (rc?.text ?? '').trim();
+    const chunkTitle = (rc?.title ?? '').toLowerCase().trim();
+    if (!chunkText) return null;
+
+    // Prioritize sources whose title matches retrievedContext.title when available
+    const orderedSources = [...selectedSources].sort((a, b) => {
+      const aMatch = chunkTitle && a.title.toLowerCase().includes(chunkTitle) ? 1 : 0;
+      const bMatch = chunkTitle && b.title.toLowerCase().includes(chunkTitle) ? 1 : 0;
+      return bMatch - aMatch;
+    });
+
+    // Candidate verbatim slices from retrievedContext.text to match against local passages
+    const normalizedLines = chunkText
+      .split(/\n+/)
+      .map((l: string) => l.trim())
+      .filter((l: string) => l.length >= 16);
+    const probeSnippets = [
+      chunkText.slice(0, 140).trim(),
+      ...normalizedLines.slice(0, 4).map((l: string) => l.slice(0, 120).trim()),
+      chunkText.slice(Math.floor(chunkText.length / 2), Math.floor(chunkText.length / 2) + 120).trim(),
+    ].filter((s) => s.length >= 12);
+
+    for (const src of orderedSources) {
+      for (const passage of src.passages) {
+        for (const probe of probeSnippets) {
+          const range = findQuoteRange(passage.text, probe);
+          if (range) {
+            return {
+              index: 0,
+              sourceId: src.id,
+              sourceTitle: src.title,
+              passageId: passage.id,
+              exactQuote: passage.text.slice(range.start, range.end),
+              explanation: 'Retrieved via Gemini File Search grounding',
+            };
+          }
+        }
+      }
+    }
+
+    // Fallback: best token-overlap passage across selectedSources
+    const chunkTokens = new Set<string>(
+      String(chunkText)
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w: string) => w.length >= 4)
+    );
+    let bestScore = 0;
+    let bestSrc: Source | null = null;
+    let bestPassage: Source['passages'][number] | null = null;
+
+    for (const src of orderedSources) {
+      for (const passage of src.passages) {
+        const lowerP = passage.text.toLowerCase();
+        let hits = 0;
+        for (const tok of chunkTokens) {
+          if (lowerP.includes(tok)) hits += 1;
+        }
+        const score = chunkTokens.size > 0 ? hits / chunkTokens.size : 0;
+        if (score > bestScore) {
+          bestScore = score;
+          bestSrc = src;
+          bestPassage = passage;
+        }
+      }
+    }
+
+    if (bestSrc && bestPassage && bestScore >= 0.15) {
+      return {
+        index: 0,
+        sourceId: bestSrc.id,
+        sourceTitle: bestSrc.title,
+        passageId: bestPassage.id,
+        exactQuote: bestPassage.text.slice(0, 140),
+        explanation: 'Retrieved via Gemini File Search grounding',
+      };
+    }
+
+    return null;
+  };
+
+  const chunkToCitation = new Map<number, number>();
+  const citations: Citation[] = [];
+  const dedupeKeyToIndex = new Map<string, number>();
+
+  const ensureChunkCitation = (chunkIdx: number): number | null => {
+    if (chunkToCitation.has(chunkIdx)) {
+      return chunkToCitation.get(chunkIdx)!;
+    }
+    const chunk = chunks[chunkIdx];
+    if (!chunk) return null;
+    const resolved = findBestPassageForChunk(chunk);
+    if (!resolved) return null;
+
+    const dedupeKey = `${resolved.sourceId}::${resolved.passageId}`;
+    const existing = dedupeKeyToIndex.get(dedupeKey);
+    if (existing) {
+      chunkToCitation.set(chunkIdx, existing);
+      return existing;
+    }
+
+    const nextIndex = citations.length + 1;
+    citations.push({ ...resolved, index: nextIndex });
+    dedupeKeyToIndex.set(dedupeKey, nextIndex);
+    chunkToCitation.set(chunkIdx, nextIndex);
+    return nextIndex;
+  };
+
+  // Convert UTF-8 byte offsets from Gemini groundingSupports to UTF-16 JS indices
+  const utf8Bytes = new TextEncoder().encode(rawText);
+  const decoder = new TextDecoder();
+  const byteOffsetToCharIdx = (byteOffset: number): number => {
+    const clamped = Math.max(0, Math.min(byteOffset, utf8Bytes.length));
+    return decoder.decode(utf8Bytes.slice(0, clamped)).length;
+  };
+
+  const insertions: Array<{ pos: number; markers: string }> = [];
+  for (const sup of supports) {
+    const indices = Array.isArray(sup?.groundingChunkIndices) ? sup.groundingChunkIndices : [];
+    const citNums = Array.from(
+      new Set(indices.map((idx: number) => ensureChunkCitation(idx)).filter((n: number | null): n is number => n !== null))
+    );
+    if (citNums.length === 0) continue;
+
+    let insertPos: number | null = null;
+    const segText = typeof sup?.segment?.text === 'string' ? sup.segment.text.trim() : '';
+    const endByte = typeof sup?.segment?.endIndex === 'number' ? sup.segment.endIndex : null;
+
+    if (endByte !== null) {
+      const approxCharEnd = byteOffsetToCharIdx(endByte);
+      if (segText) {
+        const winStart = Math.max(0, approxCharEnd - segText.length - 40);
+        const foundAt = rawText.indexOf(segText, winStart);
+        if (foundAt !== -1) {
+          insertPos = foundAt + segText.length;
+        }
+      }
+      if (insertPos === null) {
+        insertPos = Math.min(rawText.length, approxCharEnd);
+      }
+    } else if (segText) {
+      const foundAt = rawText.indexOf(segText);
+      if (foundAt !== -1) {
+        insertPos = foundAt + segText.length;
+      }
+    }
+
+    if (insertPos !== null) {
+      insertions.push({
+        pos: insertPos,
+        markers: citNums.map((n) => `[${n}]`).join(''),
+      });
+    }
+  }
+
+  // Fallback: ensure any unused grounding chunks still get mapped if supports were absent
+  if (citations.length === 0) {
+    chunks.forEach((_, idx) => ensureChunkCitation(idx));
+  }
+
+  if (insertions.length === 0) {
+    return { answer: rawText, citations };
+  }
+
+  insertions.sort((a, b) => b.pos - a.pos);
+  let annotated = rawText;
+  for (const ins of insertions) {
+    annotated = `${annotated.slice(0, ins.pos)} ${ins.markers}${annotated.slice(ins.pos)}`;
+  }
+  return { answer: annotated, citations };
 }
 
 /**
@@ -502,8 +933,9 @@ export async function queryGroundedChatClient(params: {
   customInstructions: CustomInstructionsConfig;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   overrideModel?: string;
+  onStreamDelta?: (partialText: string) => void;
 }): Promise<GroundedChatResponse> {
-  const { question, sources, customInstructions, history, overrideModel } = params;
+  const { question, sources, customInstructions, history, overrideModel, onStreamDelta } = params;
   const selectedSources = sources.filter((s) => s.selected);
 
   if (selectedSources.length === 0) {
@@ -519,12 +951,16 @@ export async function queryGroundedChatClient(params: {
   const draftingMode = isStyleDraftingMode(customInstructions, question);
   const ragCharBudget = draftingMode ? 24_000 : LONG_CONTEXT_CHAR_BUDGET;
   const retrievalEngine = getRetrievalEngine();
+  const streamingEnabled = getStreamingEnabled() && typeof onStreamDelta === 'function';
+  const fileSearchCitationsEnabled = getFileSearchCitationsEnabled();
+  const styleModeCitationsEnabled = getStyleModeCitationsEnabled();
 
   const tryGenerateForModel = async (
     targetModel: string,
     basePayload: Record<string, unknown>,
     baseGenConfig: Record<string, unknown>,
-    forcedKey?: string
+    forcedKey?: string,
+    streamJsonAnswerOnly = false
   ) => {
     const modelThinkingLevel = resolveEffectiveThinkingLevel(
       targetModel,
@@ -540,10 +976,31 @@ export async function queryGroundedChatClient(params: {
       },
     };
 
-    const run = (p: Record<string, unknown>) =>
-      forcedKey
+    let lastEmitted = '';
+    const handleStreamRaw = streamingEnabled
+      ? (accumulatedRaw: string) => {
+          const nextText = streamJsonAnswerOnly
+            ? extractJsonAnswerFieldLive(accumulatedRaw)
+            : accumulatedRaw;
+          if (nextText && nextText !== lastEmitted) {
+            lastEmitted = nextText;
+            onStreamDelta!(nextText);
+          }
+        }
+      : undefined;
+
+    const run = (p: Record<string, unknown>) => {
+      if (streamingEnabled && handleStreamRaw) {
+        return forcedKey
+          ? callGeminiStream(forcedKey, targetModel, p, handleStreamRaw)
+          : executeWithKeyRotation((key) =>
+              callGeminiStream(key, targetModel, p, handleStreamRaw)
+            );
+      }
+      return forcedKey
         ? callGeminiGenerate(forcedKey, targetModel, p)
         : executeWithKeyRotation((key) => callGeminiGenerate(key, targetModel, p));
+    };
 
     try {
       return await run(payload);
@@ -558,6 +1015,7 @@ export async function queryGroundedChatClient(params: {
             ...(fallbackThinking ? { thinkingConfig: fallbackThinking } : {}),
           },
         };
+        lastEmitted = '';
         return await run(retryPayload);
       }
       throw err;
@@ -568,7 +1026,8 @@ export async function queryGroundedChatClient(params: {
     basePayload: Record<string, unknown>,
     baseGenConfig: Record<string, unknown>,
     forcedKey?: string,
-    useFileSearchPool = false
+    useFileSearchPool = false,
+    streamJsonAnswerOnly = false
   ): Promise<{ json: any; modelUsed: string }> => {
     const autoFallback = getAutoModelFallback();
     const pool = useFileSearchPool ? FILE_SEARCH_FALLBACK_MODELS : HYBRID_RAG_FALLBACK_MODELS;
@@ -583,7 +1042,8 @@ export async function queryGroundedChatClient(params: {
           candidateModel,
           basePayload,
           baseGenConfig,
-          forcedKey
+          forcedKey,
+          streamJsonAnswerOnly
         );
         return { json, modelUsed: candidateModel };
       } catch (err) {
@@ -650,10 +1110,20 @@ export async function queryGroundedChatClient(params: {
         throw new Error('Gemini File Search returned an empty answer.');
       }
 
+      const allowFsCitations =
+        fileSearchCitationsEnabled && (!draftingMode || styleModeCitationsEnabled);
+      const fsGrounding = allowFsCitations
+        ? buildCitationsFromGroundingMetadata(
+            fsText,
+            fsJson?.candidates?.[0]?.groundingMetadata,
+            selectedSources
+          )
+        : { answer: fsText, citations: [] as Citation[] };
+
       return {
-        answer: fsText,
+        answer: fsGrounding.answer,
         insufficientContext: false,
-        citations: [],
+        citations: fsGrounding.citations,
         usedSourceCount: selectedSources.length,
         retrievalMode: 'file-search',
         modelUsed: fsModelUsed,
@@ -758,6 +1228,10 @@ export async function queryGroundedChatClient(params: {
           ? 'Keep the response concise and tight.'
           : 'Use an appropriate balanced length.';
 
+    const citationRule = styleModeCitationsEnabled
+      ? '4. Do NOT add artificial markdown headings (#, ##) or bold labels (**...**) unless present in samples. Include inline clickable [1], [2] citations referencing exact passages from SELECTED SOURCES that supplied the phrasing, template structure, or teaching points.'
+      : '4. Do NOT add artificial markdown headings (#, ##), bold labels (**...**), or [1]/[2] citation brackets inside a drafted report unless present in the uploaded sample reports or explicitly requested.';
+
     const systemInstructionText = [
       'You are an expert assistant following the user’s custom instructions and uploaded reference documents.',
       '',
@@ -768,7 +1242,7 @@ export async function queryGroundedChatClient(params: {
       '1. Use the SELECTED SOURCES below as your template database for report structure, section labels, medical terminology, lexicon, and phrasing.',
       '2. Preserve EVERY finding, measurement, quadrant, and clinical profile detail provided by the user while refining resident wording/typos into expert consultant phrasing.',
       '3. Do NOT copy patient dates, patient IDs, ages/genders, or doctor names/signatures from the sample reports.',
-      '4. Do NOT add artificial markdown headings (#, ##), bold labels (**...**), or [1]/[2] citation brackets inside a drafted report unless present in the uploaded sample reports or explicitly requested.',
+      citationRule,
       '5. If the user explicitly asks for an additional section (e.g., "Attending Feedback & Teaching Points"), include it cleanly after the main output.',
       `6. ${lengthInstruction}`,
     ].join('\n');
@@ -782,7 +1256,88 @@ export async function queryGroundedChatClient(params: {
       '',
       'USER REQUEST:',
       question,
+      ...(styleModeCitationsEnabled
+        ? [
+            '',
+            'Return a JSON object with "answer", "insufficientContext", and "citations". Put your full formatted output in "answer" with [1], [2] markers and match exact sourceId, passageId, and verbatim exactQuote from RETRIEVED REFERENCE SAMPLES above.',
+          ]
+        : []),
     ].join('\n');
+
+    if (styleModeCitationsEnabled) {
+      const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
+        {
+          systemInstruction: { parts: [{ text: systemInstructionText }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        },
+        {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              answer: {
+                type: 'STRING',
+                description:
+                  'Exact formatted report/response containing inline [1], [2] citation markers.',
+              },
+              insufficientContext: {
+                type: 'BOOLEAN',
+                description: 'False unless sources are completely irrelevant.',
+              },
+              citations: {
+                type: 'ARRAY',
+                items: {
+                  type: 'OBJECT',
+                  properties: {
+                    index: { type: 'INTEGER' },
+                    sourceId: { type: 'STRING' },
+                    passageId: { type: 'STRING' },
+                    exactQuote: { type: 'STRING' },
+                    explanation: { type: 'STRING' },
+                  },
+                  required: ['index', 'sourceId', 'passageId', 'exactQuote'],
+                },
+              },
+            },
+            required: ['answer', 'insufficientContext', 'citations'],
+          },
+        },
+        undefined,
+        false,
+        true
+      );
+
+      const rawCandidateText = extractResponseText(responseJson);
+      if (!rawCandidateText) {
+        throw new Error('Gemini returned an empty answer. Please try asking again.');
+      }
+
+      let parsed: {
+        answer?: string;
+        insufficientContext?: boolean;
+        citations?: Citation[];
+      };
+      try {
+        parsed = JSON.parse(rawCandidateText);
+      } catch {
+        throw new Error('Could not parse structured citation JSON from Gemini response.');
+      }
+
+      const verifiedCitations = Array.isArray(parsed.citations)
+        ? verifyAndAlignCitations(parsed.citations, selectedSources)
+        : [];
+
+      return {
+        answer: (parsed.answer ?? '').trim(),
+        insufficientContext: Boolean(parsed.insufficientContext),
+        citations: verifiedCitations,
+        usedSourceCount: selectedSources.length,
+        retrievalMode: selection.mode,
+        passagesUsed: selection.passagesUsed,
+        totalPassages: selection.totalPassages,
+        modelUsed: actualModelUsed,
+      };
+    }
 
     const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
       {
@@ -882,7 +1437,10 @@ export async function queryGroundedChatClient(params: {
         },
         required: ['answer', 'insufficientContext', 'citations'],
       },
-    }
+    },
+    undefined,
+    false,
+    true
   );
 
   const rawCandidateText = extractResponseText(responseJson);

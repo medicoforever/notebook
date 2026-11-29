@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -6,12 +6,35 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  Eye,
   FileText,
   Globe,
   SlidersHorizontal,
 } from 'lucide-react';
 import type { ActiveCitationFocus, Source } from '../types/notebook';
 import { findQuoteRange } from '../utils/sourceChunking';
+import { loadPdfBlobFromIDB } from '../utils/storage';
+import { getVisualPdfEnabled } from '../services/geminiKeyManager';
+import { PdfPageViewer } from './PdfPageViewer';
+
+function resolveCitationTargetPage(source: Source, passageId: string | null): number | null {
+  if (!passageId) return null;
+  const idx = source.passages.findIndex((p) => p.id === passageId);
+  if (idx === -1) return null;
+
+  // Prefer the last [Page N] marker inside or preceding the cited passage
+  const ownMatches = Array.from(source.passages[idx].text.matchAll(/\[Page\s+(\d+)\]/gi));
+  if (ownMatches.length > 0) {
+    return parseInt(ownMatches[0][1], 10);
+  }
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const prevMatches = Array.from(source.passages[i].text.matchAll(/\[Page\s+(\d+)\]/gi));
+    if (prevMatches.length > 0) {
+      return parseInt(prevMatches[prevMatches.length - 1][1], 10);
+    }
+  }
+  return null;
+}
 
 interface SourceViewerProps {
   source: Source;
@@ -35,7 +58,10 @@ export function SourceViewer({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(source.title);
   const [guideOpen, setGuideOpen] = useState(!citationFocus);
+  const [pdfBuffer, setPdfBuffer] = useState<ArrayBuffer | null>(null);
+  const [viewMode, setViewMode] = useState<'text' | 'pdf'>('text');
   const passageRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const visualPdfAllowed = source.type === 'pdf' && getVisualPdfEnabled();
 
   useEffect(() => {
     setInstructionsDraft(source.customInstructions);
@@ -45,14 +71,37 @@ export function SourceViewer({
   }, [source.id, source.customInstructions, source.title]);
 
   useEffect(() => {
+    let cancelled = false;
+    setPdfBuffer(null);
+    if (!visualPdfAllowed) {
+      setViewMode('text');
+      return;
+    }
+    void loadPdfBlobFromIDB(source.id).then((buf) => {
+      if (cancelled) return;
+      if (buf) {
+        setPdfBuffer(buf);
+        setViewMode('pdf');
+      } else {
+        setViewMode('text');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [source.id, visualPdfAllowed]);
+
+  useEffect(() => {
     if (citationFocus && citationFocus.sourceId === source.id) {
       setGuideOpen(false);
-      const targetEl = passageRefs.current.get(citationFocus.passageId);
-      if (targetEl) {
-        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (viewMode === 'text') {
+        const targetEl = passageRefs.current.get(citationFocus.passageId);
+        if (targetEl) {
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
       }
     }
-  }, [citationFocus, source.id]);
+  }, [citationFocus, source.id, viewMode]);
 
   const isDirty = instructionsDraft.trim() !== source.customInstructions.trim();
 
@@ -77,6 +126,10 @@ export function SourceViewer({
     citationFocus && citationFocus.sourceId === source.id ? citationFocus.passageId : null;
   const focusedQuote =
     citationFocus && citationFocus.sourceId === source.id ? citationFocus.exactQuote : '';
+  const targetPage = useMemo(
+    () => resolveCitationTargetPage(source, focusedPassageId),
+    [source, focusedPassageId]
+  );
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -137,6 +190,35 @@ export function SourceViewer({
             </span>
           </div>
         </div>
+
+        {pdfBuffer && (
+          <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setViewMode('pdf')}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                viewMode === 'pdf'
+                  ? 'bg-white text-[#1A73E8] shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Eye className="w-3 h-3" />
+              Pages
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('text')}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                viewMode === 'text'
+                  ? 'bg-white text-[#1A73E8] shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <FileText className="w-3 h-3" />
+              Text
+            </button>
+          </div>
+        )}
 
         {source.url && (
           <a
@@ -260,7 +342,7 @@ export function SourceViewer({
           </form>
         </section>
 
-        {/* Source Passages */}
+        {/* Source Passages / Visual PDF Pages */}
         <section aria-label="Source text content" className="space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold text-slate-500 flex items-center gap-1.5">
@@ -269,59 +351,68 @@ export function SourceViewer({
               ) : (
                 <FileText className="w-3.5 h-3.5" />
               )}
-              Source text
+              {viewMode === 'pdf' && pdfBuffer ? 'Original PDF pages' : 'Source text'}
             </h3>
             {focusedPassageId && citationFocus && (
               <span className="text-xs font-medium text-amber-800 tabular-nums">
                 Showing citation [{citationFocus.citationIndex}] · {focusedPassageId}
+                {targetPage ? ` · Page ${targetPage}` : ''}
               </span>
             )}
           </div>
 
-          <div className="space-y-3">
-            {source.passages.map((passage) => {
-              const isFocused = focusedPassageId === passage.id;
-              const quoteRange = isFocused
-                ? findQuoteRange(passage.text, focusedQuote)
-                : null;
+          {viewMode === 'pdf' && pdfBuffer ? (
+            <PdfPageViewer
+              pdfBuffer={pdfBuffer}
+              targetPage={targetPage}
+              citationIndex={citationFocus?.citationIndex ?? null}
+            />
+          ) : (
+            <div className="space-y-3">
+              {source.passages.map((passage) => {
+                const isFocused = focusedPassageId === passage.id;
+                const quoteRange = isFocused
+                  ? findQuoteRange(passage.text, focusedQuote)
+                  : null;
 
-              return (
-                <div
-                  key={passage.id}
-                  ref={(el) => {
-                    if (el) {
-                      passageRefs.current.set(passage.id, el);
-                    } else {
-                      passageRefs.current.delete(passage.id);
-                    }
-                  }}
-                  data-passage-id={passage.id}
-                  className={`rounded-lg px-3 py-2.5 text-[13.5px] leading-[1.65] transition-colors ${
-                    isFocused
-                      ? 'passage-highlight text-slate-950 ring-1 ring-amber-300'
-                      : 'text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  <div className="text-[11px] font-mono text-slate-400 mb-1 tabular-nums">
-                    {passage.id}
+                return (
+                  <div
+                    key={passage.id}
+                    ref={(el) => {
+                      if (el) {
+                        passageRefs.current.set(passage.id, el);
+                      } else {
+                        passageRefs.current.delete(passage.id);
+                      }
+                    }}
+                    data-passage-id={passage.id}
+                    className={`rounded-lg px-3 py-2.5 text-[13.5px] leading-[1.65] transition-colors ${
+                      isFocused
+                        ? 'passage-highlight text-slate-950 ring-1 ring-amber-300'
+                        : 'text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="text-[11px] font-mono text-slate-400 mb-1 tabular-nums">
+                      {passage.id}
+                    </div>
+                    <p className="whitespace-pre-wrap break-words">
+                      {quoteRange ? (
+                        <>
+                          {passage.text.slice(0, quoteRange.start)}
+                          <mark className="bg-amber-300/90 text-slate-950 rounded px-0.5 font-medium">
+                            {passage.text.slice(quoteRange.start, quoteRange.end)}
+                          </mark>
+                          {passage.text.slice(quoteRange.end)}
+                        </>
+                      ) : (
+                        passage.text
+                      )}
+                    </p>
                   </div>
-                  <p className="whitespace-pre-wrap break-words">
-                    {quoteRange ? (
-                      <>
-                        {passage.text.slice(0, quoteRange.start)}
-                        <mark className="bg-amber-300/90 text-slate-950 rounded px-0.5 font-medium">
-                          {passage.text.slice(quoteRange.start, quoteRange.end)}
-                        </mark>
-                        {passage.text.slice(quoteRange.end)}
-                      </>
-                    ) : (
-                      passage.text
-                    )}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       </div>
     </div>

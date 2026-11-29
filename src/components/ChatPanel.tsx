@@ -24,6 +24,7 @@ import { MarkdownWithCitations } from './MarkdownWithCitations';
 interface ChatPanelProps {
   notebook: Notebook;
   isSending: boolean;
+  streamingContent?: string;
   isSummarizing: boolean;
   isSidebarCollapsed: boolean;
   onExpandSidebar: () => void;
@@ -206,6 +207,7 @@ function AssistantMessageCard({
 export function ChatPanel({
   notebook,
   isSending,
+  streamingContent = '',
   isSummarizing,
   isSidebarCollapsed,
   onExpandSidebar,
@@ -233,7 +235,7 @@ export function ChatPanel({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [notebook.messages.length, isSending]);
+  }, [notebook.messages.length, isSending, streamingContent]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -446,18 +448,32 @@ export function ChatPanel({
                 )}
 
                 {isSending && (
-                  <div
-                    role="status"
-                    aria-live="polite"
-                    className="space-y-2.5 py-2 max-w-2xl"
-                  >
-                    <p className="text-xs font-medium text-slate-500">
-                      Checking selected sources and verifying citations...
-                    </p>
-                    <div className="h-3.5 bg-slate-100 rounded w-full animate-pulse" />
-                    <div className="h-3.5 bg-slate-100 rounded w-5/6 animate-pulse" />
-                    <div className="h-3.5 bg-slate-100 rounded w-2/3 animate-pulse" />
-                  </div>
+                  streamingContent ? (
+                    <div role="status" aria-live="polite" className="space-y-2 py-1">
+                      <div className="flex items-center gap-2 text-[11px] font-medium text-[#1A73E8]">
+                        <span className="inline-block w-2 h-2 rounded-full bg-[#1A73E8] animate-pulse" />
+                        Streaming response...
+                      </div>
+                      <MarkdownWithCitations
+                        content={streamingContent}
+                        citations={[]}
+                        onSelectCitation={onSelectCitation}
+                      />
+                    </div>
+                  ) : (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="space-y-2.5 py-2 max-w-2xl"
+                    >
+                      <p className="text-xs font-medium text-slate-500">
+                        Checking selected sources and verifying citations...
+                      </p>
+                      <div className="h-3.5 bg-slate-100 rounded w-full animate-pulse" />
+                      <div className="h-3.5 bg-slate-100 rounded w-5/6 animate-pulse" />
+                      <div className="h-3.5 bg-slate-100 rounded w-2/3 animate-pulse" />
+                    </div>
+                  )
                 )}
 
                 <div ref={scrollEndRef} />
