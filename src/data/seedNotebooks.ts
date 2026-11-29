@@ -43,6 +43,10 @@ export function createBlankNotebook(title = 'Untitled notebook'): Notebook {
       customText: '',
       responseLength: 'default',
     },
+    archiveMode: {
+      enabled: false,
+      modalityFilter: 'auto',
+    },
     createdAt: now,
     updatedAt: now,
   };

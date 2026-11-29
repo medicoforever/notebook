@@ -16,6 +16,7 @@ import type {
   ArchiveModeConfig,
   Source,
 } from '../types/notebook';
+import { ARCHIVE_SHARD_STORES } from '../data/archiveStores';
 import { SourceViewer } from './SourceViewer';
 
 interface SourcesPanelProps {
@@ -104,10 +105,16 @@ export function SourcesPanel({
       <div className="px-4 py-3.5 border-b border-slate-100 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-baseline gap-2 min-w-0">
           <h2 className="text-[15px] font-semibold text-slate-900">Sources</h2>
-          {sources.length > 0 && (
-            <span className="text-xs text-slate-500 tabular-nums">
-              {selectedCount}/{sources.length}
+          {archiveMode?.enabled ? (
+            <span className="text-xs text-[#1A73E8] font-medium tabular-nums">
+              {ARCHIVE_SHARD_STORES.length} cloud{sources.length > 0 ? ` + ${selectedCount}/${sources.length}` : ' stores'}
             </span>
+          ) : (
+            sources.length > 0 && (
+              <span className="text-xs text-slate-500 tabular-nums">
+                {selectedCount}/{sources.length}
+              </span>
+            )
           )}
         </div>
 
@@ -222,23 +229,64 @@ export function SourcesPanel({
       )}
 
       {/* Source List or Empty State */}
-      <div className="flex-1 overflow-y-auto notebook-scroll p-2.5">
-        {sources.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center px-5 py-10">
-            <div className="w-11 h-11 rounded-xl bg-slate-100 text-slate-500 flex items-center justify-center mb-3">
-              <FileText className="w-5 h-5" />
-            </div>
-            <p className="text-sm font-medium text-slate-800 mb-1">
-              {archiveMode?.enabled
-                ? 'Built-in archive.db is active'
-                : 'Saved sources will appear here'}
+      <div className="flex-1 overflow-y-auto notebook-scroll p-2.5 space-y-2.5">
+        {archiveMode?.enabled && (
+          <div className="space-y-1">
+            <p className="px-2 pt-0.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
+              archive.db Cloud Stores (~1.89M reports)
             </p>
-            <p className="text-xs text-slate-500 leading-relaxed max-w-[220px]">
-              {archiveMode?.enabled
-                ? 'You can ask queries immediately, or upload extra PDFs and notes here to combine them.'
-                : 'Upload PDFs, Markdown, text files, website URLs, or pasted notes to ground every answer.'}
-            </p>
+            <ul className="space-y-1">
+              {ARCHIVE_SHARD_STORES.map((st) => {
+                const modFilter = archiveMode.modalityFilter;
+                const included =
+                  modFilter === 'auto' || modFilter === 'ALL' || st.modality === modFilter;
+                return (
+                  <li
+                    key={st.id}
+                    className={`flex items-start gap-2.5 px-2.5 py-2 rounded-xl border transition-colors ${
+                      included
+                        ? 'bg-[#F8FAFE] border-[#1A73E8]/15'
+                        : 'bg-slate-50/60 border-transparent opacity-50'
+                    }`}
+                  >
+                    <Database
+                      className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${
+                        included ? 'text-[#1A73E8]' : 'text-slate-400'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[12.5px] font-medium text-slate-800 leading-snug truncate">
+                        {st.region}
+                      </p>
+                      <div className="flex items-center gap-1.5 mt-0.5 text-[10.5px] text-slate-500 tabular-nums">
+                        <span className="px-1.5 py-0.2 rounded bg-blue-50 text-[#1A73E8] font-semibold">
+                          {st.modality}
+                        </span>
+                        <span>{st.reportCount.toLocaleString()} reports</span>
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
           </div>
+        )}
+
+        {sources.length === 0 ? (
+          archiveMode?.enabled ? null : (
+            <div className="h-full flex flex-col items-center justify-center text-center px-5 py-10">
+              <div className="w-11 h-11 rounded-xl bg-slate-100 text-slate-500 flex items-center justify-center mb-3">
+                <FileText className="w-5 h-5" />
+              </div>
+              <p className="text-sm font-medium text-slate-800 mb-1">
+                Saved sources will appear here
+              </p>
+              <p className="text-xs text-slate-500 leading-relaxed max-w-[220px]">
+                Upload PDFs, Markdown, text files, website URLs, or pasted notes to ground every answer.
+              </p>
+            </div>
+          )
         ) : filteredSources.length === 0 ? (
           <div className="py-8 text-center text-xs text-slate-500">
             No sources match “{filterQuery}”.

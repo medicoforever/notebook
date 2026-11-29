@@ -15,10 +15,12 @@ import type {
   Notebook,
   Source,
 } from './types/notebook';
+import { DEFAULT_ARCHIVE_NOTEBOOK_ID } from './data/archiveStores';
 import {
   deletePdfBlobFromIDB,
   loadNotebookState,
   loadNotebookStateAsync,
+  markArchiveNotebookDeleted,
   saveNotebookState,
 } from './utils/storage';
 import {
@@ -199,6 +201,9 @@ export default function App() {
 
   const handleDeleteNotebook = (id: string) => {
     if (notebooks.length <= 1) return;
+    if (id === DEFAULT_ARCHIVE_NOTEBOOK_ID) {
+      markArchiveNotebookDeleted();
+    }
     const doomed = notebooks.find((n) => n.id === id);
     if (doomed) {
       for (const s of doomed.sources) {

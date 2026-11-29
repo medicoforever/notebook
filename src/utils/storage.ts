@@ -6,26 +6,66 @@ import {
 import { DEFAULT_ARCHIVE_NOTEBOOK_ID } from '../data/archiveStores';
 
 const STORAGE_KEY = 'sourcenotebook_state_v1';
-const ARCHIVE_SEEDED_FLAG = 'sourcenotebook_archive_default_seeded_v1';
+const ARCHIVE_DELETED_FLAG = 'sourcenotebook_archive_deleted_v1';
+const ARCHIVE_ACTIVE_MIGRATED_FLAG = 'sourcenotebook_archive_active_v2';
+
+export function markArchiveNotebookDeleted(): void {
+  try {
+    window.localStorage.setItem(ARCHIVE_DELETED_FLAG, 'true');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function normalizeArchiveFields(notebooks: Notebook[]): Notebook[] {
+  return notebooks.map((n) =>
+    n.archiveMode
+      ? n
+      : {
+          ...n,
+          archiveMode: {
+            enabled: n.id === DEFAULT_ARCHIVE_NOTEBOOK_ID,
+            modalityFilter: 'auto',
+          },
+        }
+  );
+}
 
 function ensureArchiveDefaultInState(state: PersistedState): PersistedState {
   try {
-    const alreadySeeded = window.localStorage.getItem(ARCHIVE_SEEDED_FLAG) === 'true';
-    const hasArchive = state.notebooks.some((n) => n.id === DEFAULT_ARCHIVE_NOTEBOOK_ID);
+    const normalized = normalizeArchiveFields(state.notebooks);
+    const userDeleted = window.localStorage.getItem(ARCHIVE_DELETED_FLAG) === 'true';
+    const hasArchive = normalized.some((n) => n.id === DEFAULT_ARCHIVE_NOTEBOOK_ID);
+    const activeMigrated = window.localStorage.getItem(ARCHIVE_ACTIVE_MIGRATED_FLAG) === 'true';
+
     if (hasArchive) {
-      if (!alreadySeeded) {
-        window.localStorage.setItem(ARCHIVE_SEEDED_FLAG, 'true');
+      if (!activeMigrated) {
+        window.localStorage.setItem(ARCHIVE_ACTIVE_MIGRATED_FLAG, 'true');
+        if (state.activeNotebookId === 'nb-sample-apollo') {
+          return {
+            notebooks: normalized,
+            activeNotebookId: DEFAULT_ARCHIVE_NOTEBOOK_ID,
+          };
+        }
       }
-      return state;
+      return {
+        notebooks: normalized,
+        activeNotebookId: state.activeNotebookId,
+      };
     }
-    if (!alreadySeeded) {
-      window.localStorage.setItem(ARCHIVE_SEEDED_FLAG, 'true');
+
+    if (!userDeleted) {
+      window.localStorage.setItem(ARCHIVE_ACTIVE_MIGRATED_FLAG, 'true');
       const archiveNb = createArchiveDefaultNotebook();
       return {
-        notebooks: [archiveNb, ...state.notebooks],
+        notebooks: [archiveNb, ...normalized],
         activeNotebookId: archiveNb.id,
       };
     }
+    return {
+      notebooks: normalized,
+      activeNotebookId: state.activeNotebookId,
+    };
   } catch {
     // Ignore storage errors
   }
