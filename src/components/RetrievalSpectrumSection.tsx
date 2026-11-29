@@ -171,7 +171,7 @@ export function RetrievalSpectrumSection({
 
         <div className="flex flex-wrap gap-1.5 pt-1 text-[10.5px] text-slate-600 tabular-nums">
           <span className="px-2 py-0.5 rounded-full bg-slate-100">
-            Shortlist: <strong>{tuning.preset === 'auto' ? 'Auto (45–160)' : tuning.maxCandidates}</strong>
+            Shortlist: <strong>{tuning.preset === 'auto' ? 'Auto (50–160)' : tuning.maxCandidates}</strong>
           </span>
           <span className="px-2 py-0.5 rounded-full bg-slate-100">
             Max Findings: <strong>{tuning.preset === 'auto' ? 'Auto (6–24)' : tuning.maxSubQueries}</strong>

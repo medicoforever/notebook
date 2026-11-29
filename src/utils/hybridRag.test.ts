@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeLexicalScore,
   cosineSimilarity,
   decomposeClinicalFindings,
+  extractRetrievalQuery,
   resolveAdaptiveRetrievalParams,
   selectGroundedPassages,
+  tokenizeForSearch,
   verifyAndAlignCitations,
 } from './hybridRag';
 import { DEFAULT_RETRIEVAL_TUNING } from '../services/geminiKeyManager';
@@ -135,9 +138,50 @@ test('resolveAdaptiveRetrievalParams scales up automatically for complex multi-f
     config: DEFAULT_RETRIEVAL_TUNING,
   });
 
-  assert.equal(simple.maxCandidates, 45);
+  assert.equal(simple.maxCandidates, 75);
+  assert.equal(simple.rrfBalance, 'semantic-heavy');
   assert.ok(complex.maxCandidates >= 110);
   assert.ok(complex.charBudget > simple.charBudget);
   assert.ok(complex.fileSearchTopK > simple.fileSearchTopK);
   assert.equal(complex.rrfBalance, 'keyword-heavy');
+});
+
+test('extractRetrievalQuery handles nested braces and unbraced semantic prompts uniformly', () => {
+  const nested =
+    '{I have the following raw findings of an MRI report {mri right ankle - plantar bursitis}. Draft a complete MRI report. Act as an expert attending radiologist.}';
+  assert.equal(extractRetrievalQuery(nested), 'mri right ankle - plantar bursitis');
+
+  const unbraced =
+    'I have the following raw findings of an MRI report: mri right ankle - plantar bursitis. Draft a complete MRI report based on these findings. These are findings by my visual interpretation.';
+  assert.equal(extractRetrievalQuery(unbraced), 'mri right ankle - plantar bursitis.');
+
+  const semanticUnbraced =
+    'Fluid swelling under the sole of the heel in right ankle scan, write consultant report';
+  const extracted = extractRetrievalQuery(semanticUnbraced);
+  assert.ok(extracted.includes('Fluid swelling under the sole of the heel in right ankle scan'));
+  assert.ok(!extracted.toLowerCase().includes('consultant report'));
+});
+
+test('computeLexicalScore bridges clinical lay/morphological variants while favoring exact matches', () => {
+  const tokens = tokenizeForSearch('fluid swelling sole heel ankle');
+  const idfMap = new Map<string, number>([
+    ['ankle', 2.5],
+    ['plantar', 3.5],
+    ['effusion', 3.0],
+    ['bursitis', 4.0],
+    ['edema', 3.0],
+  ]);
+
+  const ankleMatch = computeLexicalScore(
+    tokens,
+    'MRI right ankle demonstrates plantar bursitis with small calcaneal fluid effusion and marrow edema.',
+    idfMap
+  );
+  const unrelatedKnee = computeLexicalScore(
+    tokens,
+    'MRI left knee shows intact ACL, PCL, and medial meniscus.',
+    idfMap
+  );
+
+  assert.ok(ankleMatch > unrelatedKnee && ankleMatch > 5);
 });

@@ -63,13 +63,58 @@ const STOP_WORDS = new Set([
   'not',
 ]);
 
-export function extractRetrievalQuery(rawQuery: string): string {
-  const braceMatches = [...rawQuery.matchAll(/\{([^}]{3,4000})\}/g)]
-    .map((m) => m[1].trim())
+const META_PROMPT_SENTENCE_RE =
+  /\b(?:these are findings by my visual interpretation|my visual interpretation may be wrong|since i am a radiology resident|do not simply copy my raw wording|act as an? expert attending radiologist|translate my descriptive findings into|you must format it exactly like|sample reports in the uploaded|append a separate section titled|attending feedback\s*(?:&|and)\s*teaching points|critical\s*['"]?pertinent negatives['"]?\s*that a resident|what else to look for on the images|based on the pathologies i identified|analyze my raw findings against)\b/i;
+
+const META_LEAD_IN_RE =
+  /^(?:i have the following raw findings(?: of an? (?:mri|ct|usg|ultrasound|x-ray|scan|imaging)?\s*report)?\s*[:\-–]?|draft a complete\s+(?:mri|ct|radiology|medical)?\s*report(?:\s+(?:based on these findings|for))?\s*[:\-–]?|write a complete\s+(?:mri|ct|radiology|medical)?\s*report(?:\s+(?:based on|for))?\s*[:\-–]?|these are the findings\s*[:\-–]?|raw findings\s*[:\-–]?|patient findings\s*[:\-–]?|please\s+(?:draft|write|refine)\s+(?:a\s+)?(?:report\s+(?:for|on))?\s*[:\-–]?)\s*/i;
+
+const META_TRAILING_RE =
+  /[,;\s]*(?:draft a complete\s+(?:mri|ct|radiology|medical)?\s*report\b.*|based on these findings\b.*|act as an? expert attending\b.*|write (?:a )?consultant report\b.*)$/i;
+
+export function cleanMetaPromptBoilerplate(rawText: string): string {
+  const sentences = rawText
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
     .filter(Boolean);
-  if (braceMatches.length > 0) {
-    return braceMatches.join(' ');
+
+  const kept: string[] = [];
+  for (const sentence of sentences) {
+    if (META_PROMPT_SENTENCE_RE.test(sentence)) {
+      // Check if anything clinical precedes the meta instruction on the same chunk
+      const strippedLead = sentence.replace(META_LEAD_IN_RE, '').replace(META_TRAILING_RE, '').trim();
+      if (strippedLead && !META_PROMPT_SENTENCE_RE.test(strippedLead) && strippedLead.length >= 6) {
+        kept.push(strippedLead);
+      }
+      continue;
+    }
+    const cleaned = sentence.replace(META_LEAD_IN_RE, '').replace(META_TRAILING_RE, '').trim();
+    if (cleaned.length >= 4) {
+      kept.push(cleaned);
+    }
   }
+
+  return kept.join('\n').trim();
+}
+
+export function extractRetrievalQuery(rawQuery: string): string {
+  // 1. Extract innermost leaf {...} spans so double/triple nested braces (e.g. {prompt {findings}})
+  //    or double-opening braces ({{findings}) isolate ONLY the inner clinical text cleanly.
+  const leafMatches = [...rawQuery.matchAll(/\{([^{}]{3,4000})\}/g)]
+    .map((m) => cleanMetaPromptBoilerplate(m[1].trim()) || m[1].trim())
+    .filter((m) => m.length >= 3 && !META_PROMPT_SENTENCE_RE.test(m));
+
+  if (leafMatches.length > 0) {
+    return leafMatches.join('\n');
+  }
+
+  // 2. Fallback when user did NOT use any {...} braces: strip conversational prompt wrapper
+  //    sentences while keeping all clinical findings and semantic descriptions intact.
+  const cleanedUnbraced = cleanMetaPromptBoilerplate(rawQuery);
+  if (cleanedUnbraced.length >= 4) {
+    return cleanedUnbraced.slice(0, 2500);
+  }
+
   return rawQuery.slice(0, 2000);
 }
 
@@ -195,9 +240,11 @@ export function resolveAdaptiveRetrievalParams(params: {
   let fileSearchTopK: number;
 
   if (subQueryCount <= 2 && distilled.length < 320) {
-    maxCandidates = 45;
+    // When no exact medical measurements/codes are present (descriptive or semantic phrasing),
+    // widen Stage-1 candidates from 45 -> 75 so Stage-2 gemini-embedding-2 catches synonyms reliably.
+    maxCandidates = hasExactClinicalTokens ? 50 : 75;
     maxSubQueries = 6;
-    perFindingLexicalCap = 15;
+    perFindingLexicalCap = 16;
     charBudget = draftingMode ? 18_000 : 28_000;
     neighborWindow = 2;
     rrfBalance = hasExactClinicalTokens ? 'balanced' : 'semantic-heavy';
@@ -541,6 +588,27 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
+const CLINICAL_SYNONYM_BRIDGE: Record<string, string[]> = {
+  fluid: ['effusion', 'collection'],
+  effusion: ['fluid', 'collection'],
+  swelling: ['edema', 'edematous', 'effusion'],
+  edema: ['edematous', 'swelling'],
+  edematous: ['edema', 'swelling'],
+  torn: ['tear', 'rupture'],
+  tear: ['torn', 'rupture'],
+  rupture: ['tear', 'torn'],
+  bursa: ['bursitis', 'bursal'],
+  bursitis: ['bursa', 'bursal'],
+  bursal: ['bursa', 'bursitis'],
+  inflammation: ['tendinitis', 'tendinosis', 'bursitis', 'synovitis', 'inflammatory'],
+  heel: ['calcaneal', 'calcaneus', 'plantar', 'retrocalcaneal'],
+  sole: ['plantar'],
+  tendon: ['tendinosis', 'tendinopathy', 'tendinitis'],
+  avulsed: ['avulsion'],
+  avulsion: ['avulsed'],
+  ligament: ['ligamentous'],
+};
+
 export function computeLexicalScore(
   queryTokens: string[],
   passageText: string,
@@ -551,18 +619,49 @@ export function computeLexicalScore(
   if (passageTokens.length === 0) return 0;
 
   const tf = new Map<string, number>();
+  const stemTf = new Map<string, number>();
   for (const tok of passageTokens) {
     tf.set(tok, (tf.get(tok) ?? 0) + 1);
+    if (tok.length >= 6) {
+      const stem = tok.slice(0, 5);
+      stemTf.set(stem, (stemTf.get(stem) ?? 0) + 1);
+    }
   }
 
   let score = 0;
   const uniqueQuery = new Set(queryTokens);
   for (const qTok of uniqueQuery) {
-    const freq = tf.get(qTok) ?? 0;
-    if (freq > 0) {
-      const idf = idfMap.get(qTok) ?? 1;
-      // BM25-like saturation
-      score += idf * ((freq * 2.2) / (freq + 1.2));
+    const exactFreq = tf.get(qTok) ?? 0;
+    const idf = idfMap.get(qTok) ?? 1;
+    if (exactFreq > 0) {
+      // BM25-like saturation for exact term matches
+      score += idf * ((exactFreq * 2.2) / (exactFreq + 1.2));
+      continue;
+    }
+
+    // Soft fallback (0.45x): shared 5-char root for >=6-char terms (e.g. calcific/calcification)
+    // or safe clinical lay->medical synonym bridge (e.g. fluid->effusion, heel->calcaneal/plantar).
+    let softFreq = 0;
+    let softIdf = idf;
+    if (qTok.length >= 6) {
+      const sCount = stemTf.get(qTok.slice(0, 5)) ?? 0;
+      if (sCount > 0) softFreq = sCount;
+    }
+    if (softFreq === 0) {
+      const alts = CLINICAL_SYNONYM_BRIDGE[qTok];
+      if (alts) {
+        for (const alt of alts) {
+          const altFreq = tf.get(alt) ?? 0;
+          if (altFreq > 0) {
+            softFreq = altFreq;
+            softIdf = Math.max(idf, idfMap.get(alt) ?? idf);
+            break;
+          }
+        }
+      }
+    }
+    if (softFreq > 0) {
+      score += 0.45 * softIdf * ((softFreq * 2.2) / (softFreq + 1.2));
     }
   }
   return score;
