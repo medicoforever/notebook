@@ -1,4 +1,5 @@
 import type {
+  ArchiveModeConfig,
   Citation,
   CustomInstructionsConfig,
   RetrievalMode,
@@ -6,11 +7,18 @@ import type {
 } from '../types/notebook';
 import { extractText } from 'unpdf';
 import {
+  ARCHIVE_SHARD_STORES,
+  ArchiveShardStore,
+  selectArchiveStoresForQuery,
+} from '../data/archiveStores';
+import {
   buildGroundedSystemInstruction,
   buildSourceContextBlock,
   validateCustomInstructions,
 } from '../utils/promptBuilder';
 import {
+  decomposeClinicalFindings,
+  extractRetrievalQuery,
   getTotalSelectedChars,
   HybridSelectionResult,
   preFilterLexicalCandidates,
@@ -20,7 +28,7 @@ import {
   selectMultiFindingPassages,
   verifyAndAlignCitations,
 } from '../utils/hybridRag';
-import { findQuoteRange } from '../utils/sourceChunking';
+import { findQuoteRange, segmentSourceText } from '../utils/sourceChunking';
 import {
   ApiKeyRecord,
   getAutoModelFallback,
@@ -933,13 +941,23 @@ export async function queryGroundedChatClient(params: {
   sources: Source[];
   customInstructions: CustomInstructionsConfig;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  archiveMode?: ArchiveModeConfig;
   overrideModel?: string;
   onStreamDelta?: (partialText: string) => void;
 }): Promise<GroundedChatResponse> {
-  const { question, sources, customInstructions, history, overrideModel, onStreamDelta } = params;
+  const {
+    question,
+    sources,
+    customInstructions,
+    history,
+    archiveMode,
+    overrideModel,
+    onStreamDelta,
+  } = params;
   const selectedSources = sources.filter((s) => s.selected);
+  const archiveEnabled = Boolean(archiveMode?.enabled);
 
-  if (selectedSources.length === 0) {
+  if (selectedSources.length === 0 && !archiveEnabled) {
     throw new Error('Select at least one source before asking a question.');
   }
 
@@ -1073,8 +1091,211 @@ export async function queryGroundedChatClient(params: {
     throw lastErr;
   };
 
+  // Built-in Archive.db Sharded File Search Path
+  let archiveVirtualSources: Source[] = [];
+  if (archiveEnabled && archiveMode) {
+    const allStoredKeys = getStoredApiKeys();
+    const usableKeys = allStoredKeys.filter((k) => k.status !== 'invalid');
+    const keyPool = usableKeys.length > 0 ? usableKeys : allStoredKeys;
+    const keyByMask = new Map(keyPool.map((k) => [maskApiKey(k.key), k.key]));
+
+    const distilled = extractRetrievalQuery(question);
+    const rankedStores = selectArchiveStoresForQuery(
+      distilled,
+      archiveMode.modalityFilter,
+      3
+    );
+
+    const matchedPairs: Array<{ store: ArchiveShardStore; ownerKey: string }> = [];
+    for (const st of rankedStores) {
+      const ownerKey = keyByMask.get(st.keyMask);
+      if (ownerKey) matchedPairs.push({ store: st, ownerKey });
+    }
+    if (matchedPairs.length === 0) {
+      for (const st of ARCHIVE_SHARD_STORES) {
+        const ownerKey = keyByMask.get(st.keyMask);
+        if (ownerKey) {
+          matchedPairs.push({ store: st, ownerKey });
+          if (matchedPairs.length >= 2) break;
+        }
+      }
+    }
+
+    if (matchedPairs.length === 0) {
+      const neededMasks = rankedStores.map((s) => `${s.keyMask} (${s.modality})`).join(', ');
+      throw new Error(
+        `No matching API key found for the built-in archive.db File Search stores (${neededMasks}). Add your Gemini API key(s) in "Add Gemini Key" or upload local sources.`
+      );
+    }
+
+    const canDirectSingleStoreFs =
+      matchedPairs.length === 1 &&
+      selectedSources.length === 0 &&
+      (FILE_SEARCH_FALLBACK_MODELS.includes(primaryModel) ||
+        primaryModel === 'gemini-2.5-flash');
+
+    if (canDirectSingleStoreFs) {
+      const target = matchedPairs[0];
+      const lengthInstruction =
+        customInstructions.responseLength === 'longer'
+          ? 'Provide a thorough, complete response.'
+          : customInstructions.responseLength === 'shorter'
+            ? 'Keep the response concise and tight.'
+            : 'Use an appropriate balanced length.';
+      const fsSystem = draftingMode
+        ? [
+            'MANDATORY USER CUSTOM INSTRUCTIONS:',
+            customInstructions.customText.trim(),
+            '',
+            'STYLE & GROUNDING RULES:',
+            '1. Retrieve sample reports from the archive.db File Search store and strictly mirror their structure, section labels, and medical lexicon.',
+            '2. Do NOT copy patient dates, patient IDs, ages/genders, or doctor signatures from sample reports.',
+            '3. Do NOT add artificial markdown headings (#, ##) or bold wrappers inside the drafted report unless present in the sample reports.',
+            `4. ${lengthInstruction}`,
+          ].join('\n')
+        : buildGroundedSystemInstruction(customInstructions, []);
+
+      const { json: fsJson, modelUsed: fsModelUsed } = await generateWithResilience(
+        {
+          systemInstruction: { parts: [{ text: fsSystem }] },
+          contents: [{ role: 'user', parts: [{ text: question }] }],
+          tools: [
+            {
+              fileSearch: {
+                fileSearchStoreNames: [target.store.storeName],
+                topK: retrievalParams.fileSearchTopK,
+              },
+            },
+          ],
+        },
+        {},
+        target.ownerKey,
+        true
+      );
+
+      const fsText = extractResponseText(fsJson);
+      if (!fsText) {
+        throw new Error('Archive File Search returned an empty answer.');
+      }
+
+      const gmChunks: any[] = Array.isArray(
+        fsJson?.candidates?.[0]?.groundingMetadata?.groundingChunks
+      )
+        ? fsJson.candidates[0].groundingMetadata.groundingChunks
+        : [];
+      const retrievedChunkTexts = gmChunks
+        .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
+        .filter(Boolean);
+      const virtualSource: Source = {
+        id: target.store.id,
+        title: `Archive (${target.store.region})`,
+        type: 'text',
+        content: retrievedChunkTexts.join('\n\n'),
+        passages: segmentSourceText(retrievedChunkTexts.join('\n\n')),
+        customInstructions: '',
+        selected: true,
+        wordCount: 0,
+        addedAt: new Date().toISOString(),
+      };
+
+      const allowFsCitations =
+        fileSearchCitationsEnabled && (!draftingMode || styleModeCitationsEnabled);
+      const fsGrounding =
+        allowFsCitations && virtualSource.passages.length > 0
+          ? buildCitationsFromGroundingMetadata(
+              fsText,
+              fsJson?.candidates?.[0]?.groundingMetadata,
+              [virtualSource]
+            )
+          : { answer: fsText, citations: [] as Citation[] };
+
+      return {
+        answer: fsGrounding.answer,
+        insufficientContext: false,
+        citations: fsGrounding.citations,
+        usedSourceCount: 1,
+        retrievalMode: 'file-search',
+        passagesUsed: gmChunks.length,
+        totalPassages: target.store.reportCount,
+        modelUsed: fsModelUsed,
+      };
+    }
+
+    // 2-Step Multi-Store Retrieval -> Synthesize with User's Exact Selected Model (Gemini 4 Hydrogen, 3.8 Flash, Robotics ER 2, etc.)
+    const decomposed = decomposeClinicalFindings(question, retrievalParams.maxSubQueries);
+    const fsRetrievalQuery = [
+      'Retrieve representative verbatim sample radiology reports, section layouts, and clinical phrasings matching these findings:',
+      ...decomposed.slice(0, 12).map((line, i) => `${i + 1}. ${line}`),
+    ].join('\n');
+
+    const fsRetrieverModels = [
+      'gemini-3-flash-preview',
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash',
+    ];
+
+    const pairResults = await Promise.all(
+      matchedPairs.map(async ({ store, ownerKey }) => {
+        for (const rModel of fsRetrieverModels) {
+          try {
+            const body: Record<string, unknown> = {
+              contents: [{ role: 'user', parts: [{ text: fsRetrievalQuery }] }],
+              tools: [
+                {
+                  fileSearch: {
+                    fileSearchStoreNames: [store.storeName],
+                    topK: retrievalParams.fileSearchTopK,
+                  },
+                },
+              ],
+              generationConfig: {
+                thinkingConfig: buildThinkingConfigForModel(rModel, 'minimal'),
+              },
+            };
+            const resJson = await callGeminiGenerate(ownerKey, rModel, body);
+            const gm = resJson?.candidates?.[0]?.groundingMetadata;
+            const chunks = Array.isArray(gm?.groundingChunks) ? gm.groundingChunks : [];
+            const chunkTexts = chunks
+              .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
+              .filter(Boolean);
+            const summaryTxt = extractResponseText(resJson);
+            const combined = chunkTexts.length > 0 ? chunkTexts.join('\n\n') : summaryTxt;
+            if (!combined.trim()) continue;
+            const passages = segmentSourceText(combined);
+            const src: Source = {
+              id: store.id,
+              title: `Archive · ${store.region}`,
+              type: 'text',
+              content: combined,
+              passages,
+              customInstructions: '',
+              selected: true,
+              wordCount: combined.split(/\s+/).length,
+              addedAt: new Date().toISOString(),
+            };
+            return src;
+          } catch {
+            // Try next retriever model for this store
+          }
+        }
+        return null;
+      })
+    );
+
+    archiveVirtualSources = pairResults.filter((s): s is Source => s !== null);
+    if (archiveVirtualSources.length === 0 && selectedSources.length === 0) {
+      throw new Error(
+        'Could not retrieve matching reports from the archive.db File Search stores. Check your API keys or upload local sources.'
+      );
+    }
+  }
+
+  // Combine any Archive.db retrieved sources with user-selected sources
+  const combinedSources = [...archiveVirtualSources, ...selectedSources];
+
   // Optional Gemini File Search API path (when user selects Gemini File Search Store & model supports it)
   if (
+    !archiveEnabled &&
     retrievalEngine === 'file-search' &&
     getTotalSelectedChars(selectedSources) > retrievalParams.longContextBypassChars &&
     !primaryModel.includes('robotics')
@@ -1147,13 +1368,13 @@ export async function queryGroundedChatClient(params: {
   // 2-Stage Adaptive Multi-Finding Hybrid RAG (Default — works across ALL rotated API keys & models):
   // Under longContextBypassChars: lossless full context
   // Over longContextBypassChars: Interleaved per-finding BM25 pre-filter -> parallel gemini-embedding-2 (IndexedDB cached) -> RRF + expansion
-  const totalSelectedChars = getTotalSelectedChars(selectedSources);
+  const totalSelectedChars = getTotalSelectedChars(combinedSources);
   let selection: HybridSelectionResult;
 
   if (totalSelectedChars > retrievalParams.longContextBypassChars) {
     const multiPre = preFilterMultiFindingCandidates({
       query: question,
-      sources: selectedSources,
+      sources: combinedSources,
       maxCandidates: retrievalParams.maxCandidates,
       maxSubQueries: retrievalParams.maxSubQueries,
       perFindingLexicalCap: retrievalParams.perFindingLexicalCap,
@@ -1182,7 +1403,7 @@ export async function queryGroundedChatClient(params: {
 
       selection = selectMultiFindingPassages({
         preFilter: multiPre,
-        sources: selectedSources,
+        sources: combinedSources,
         subQueryEmbeddings,
         passageEmbeddings,
         charBudget: retrievalParams.charBudget,
@@ -1196,7 +1417,7 @@ export async function queryGroundedChatClient(params: {
       try {
         const { candidates, distilledQuery } = preFilterLexicalCandidates({
           query: question,
-          sources: selectedSources,
+          sources: combinedSources,
           maxCandidates: retrievalParams.maxCandidates,
         });
         const textsToEmbed = [
@@ -1215,7 +1436,7 @@ export async function queryGroundedChatClient(params: {
 
       selection = selectGroundedPassages({
         query: question,
-        sources: selectedSources,
+        sources: combinedSources,
         queryEmbedding,
         passageEmbeddings,
         charBudget: retrievalParams.charBudget,
@@ -1227,7 +1448,7 @@ export async function queryGroundedChatClient(params: {
   } else {
     selection = selectGroundedPassages({
       query: question,
-      sources: selectedSources,
+      sources: combinedSources,
       charBudget: retrievalParams.longContextBypassChars,
     });
   }
@@ -1345,15 +1566,15 @@ export async function queryGroundedChatClient(params: {
       }
 
       const verifiedCitations = Array.isArray(parsed.citations)
-        ? verifyAndAlignCitations(parsed.citations, selectedSources)
+        ? verifyAndAlignCitations(parsed.citations, combinedSources)
         : [];
 
       return {
         answer: (parsed.answer ?? '').trim(),
         insufficientContext: Boolean(parsed.insufficientContext),
         citations: verifiedCitations,
-        usedSourceCount: selectedSources.length,
-        retrievalMode: selection.mode,
+        usedSourceCount: combinedSources.length,
+        retrievalMode: archiveVirtualSources.length > 0 ? 'file-search' : selection.mode,
         passagesUsed: selection.passagesUsed,
         totalPassages: selection.totalPassages,
         modelUsed: actualModelUsed,
@@ -1377,8 +1598,8 @@ export async function queryGroundedChatClient(params: {
       answer: answerText,
       insufficientContext: false,
       citations: [],
-      usedSourceCount: selectedSources.length,
-      retrievalMode: selection.mode,
+      usedSourceCount: combinedSources.length,
+      retrievalMode: archiveVirtualSources.length > 0 ? 'file-search' : selection.mode,
       passagesUsed: selection.passagesUsed,
       totalPassages: selection.totalPassages,
       modelUsed: actualModelUsed,
@@ -1483,15 +1704,15 @@ export async function queryGroundedChatClient(params: {
   }
 
   const verifiedCitations = Array.isArray(parsed.citations)
-    ? verifyAndAlignCitations(parsed.citations, selectedSources)
+    ? verifyAndAlignCitations(parsed.citations, combinedSources)
     : [];
 
   return {
     answer: (parsed.answer ?? '').trim(),
     insufficientContext: Boolean(parsed.insufficientContext),
     citations: verifiedCitations,
-    usedSourceCount: selectedSources.length,
-    retrievalMode: selection.mode,
+    usedSourceCount: combinedSources.length,
+    retrievalMode: archiveVirtualSources.length > 0 ? 'file-search' : selection.mode,
     passagesUsed: selection.passagesUsed,
     totalPassages: selection.totalPassages,
     modelUsed: actualModelUsed,

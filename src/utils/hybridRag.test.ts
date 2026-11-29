@@ -11,6 +11,7 @@ import {
   verifyAndAlignCitations,
 } from './hybridRag';
 import { DEFAULT_RETRIEVAL_TUNING } from '../services/geminiKeyManager';
+import { selectArchiveStoresForQuery } from '../data/archiveStores';
 import type { Source } from '../types/notebook';
 
 function makeSource(id: string, title: string, texts: string[]): Source {
@@ -184,4 +185,27 @@ test('computeLexicalScore bridges clinical lay/morphological variants while favo
   );
 
   assert.ok(ankleMatch > unrelatedKnee && ankleMatch > 5);
+});
+
+test('selectArchiveStoresForQuery routes MRI, CT, and US queries to matching archive shards', () => {
+  const mriShoulder = selectArchiveStoresForQuery(
+    'MRI right shoulder supraspinatus tear and LHBT tendinosis',
+    'auto',
+    2
+  );
+  assert.equal(mriShoulder[0].id, 'k1_mri_msk_and_specialty');
+
+  const ctChest = selectArchiveStoresForQuery(
+    'HRCT thorax ground glass haziness bilateral lower lobes',
+    'auto',
+    2
+  );
+  assert.equal(ctChest[0].id, 'k4_ct_chest_mammo');
+
+  const usPelvis = selectArchiveStoresForQuery(
+    'TVS pelvis uterus thickened endometrium ovary',
+    'US',
+    2
+  );
+  assert.equal(usPelvis[0].id, 'k7_us_pelvis_obs');
 });

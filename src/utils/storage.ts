@@ -1,7 +1,36 @@
 import type { Notebook } from '../types/notebook';
-import { createSeedNotebooks } from '../data/seedNotebooks';
+import {
+  createArchiveDefaultNotebook,
+  createSeedNotebooks,
+} from '../data/seedNotebooks';
+import { DEFAULT_ARCHIVE_NOTEBOOK_ID } from '../data/archiveStores';
 
 const STORAGE_KEY = 'sourcenotebook_state_v1';
+const ARCHIVE_SEEDED_FLAG = 'sourcenotebook_archive_default_seeded_v1';
+
+function ensureArchiveDefaultInState(state: PersistedState): PersistedState {
+  try {
+    const alreadySeeded = window.localStorage.getItem(ARCHIVE_SEEDED_FLAG) === 'true';
+    const hasArchive = state.notebooks.some((n) => n.id === DEFAULT_ARCHIVE_NOTEBOOK_ID);
+    if (hasArchive) {
+      if (!alreadySeeded) {
+        window.localStorage.setItem(ARCHIVE_SEEDED_FLAG, 'true');
+      }
+      return state;
+    }
+    if (!alreadySeeded) {
+      window.localStorage.setItem(ARCHIVE_SEEDED_FLAG, 'true');
+      const archiveNb = createArchiveDefaultNotebook();
+      return {
+        notebooks: [archiveNb, ...state.notebooks],
+        activeNotebookId: archiveNb.id,
+      };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return state;
+}
 const IDB_NAME = 'SourceNotebookDB';
 const IDB_VERSION = 3;
 const IDB_STORE = 'state';
@@ -159,7 +188,7 @@ export async function loadNotebookStateAsync(): Promise<PersistedState | null> {
           const validActive = val.notebooks.some((n) => n.id === val.activeNotebookId)
             ? (val.activeNotebookId as string)
             : val.notebooks[0].id;
-          resolve({ notebooks: val.notebooks, activeNotebookId: validActive });
+          resolve(ensureArchiveDefaultInState({ notebooks: val.notebooks, activeNotebookId: validActive }));
         } else {
           resolve(null);
         }
@@ -205,7 +234,7 @@ export function loadNotebookState(): PersistedState {
         const validActive = parsed.notebooks.some((n) => n.id === parsed.activeNotebookId)
           ? (parsed.activeNotebookId as string)
           : parsed.notebooks[0].id;
-        return { notebooks: parsed.notebooks, activeNotebookId: validActive };
+        return ensureArchiveDefaultInState({ notebooks: parsed.notebooks, activeNotebookId: validActive });
       }
     }
   } catch {

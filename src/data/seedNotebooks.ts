@@ -1,5 +1,6 @@
 import type { Notebook, Source } from '../types/notebook';
 import { countWords, segmentSourceText } from '../utils/sourceChunking';
+import { DEFAULT_ARCHIVE_NOTEBOOK_ID } from './archiveStores';
 
 export function createSourceRecord(params: {
   id?: string;
@@ -71,6 +72,34 @@ Remediation & Action Items
 - Separated bulk re-index traffic into a dedicated Kafka topic "apollo-bulk-reindex-v2" so real-time source updates always purge within the 450ms SLA (Owner: Ingest Team, completed August 22, 2026).
 - Added automated citation-offset drift assertions in canary checks before every production rollout.`;
 
+export function createArchiveDefaultNotebook(): Notebook {
+  const now = new Date().toISOString();
+  return {
+    id: DEFAULT_ARCHIVE_NOTEBOOK_ID,
+    title: 'Radiology Archive (archive.db)',
+    summary:
+      'Connected via Gemini File Search to ~1.89M de-identified clinical radiology reports from archive.db (MRI MSK/Spine/Neuro, CT, Ultrasound, X-Ray, Mammography, and Nuclear Medicine). You can also add extra PDFs or notes alongside it at any time.',
+    suggestedQuestions: [
+      'Draft an MRI right shoulder report with supraspinatus tear, LHBT tendinosis, AC joint arthropathy, and Attending Feedback & Teaching Points.',
+      'Draft an MRI right ankle report for plantar bursitis using exact consultant terminology and phrasing.',
+      'Show sample HRCT thorax phrasing and impression formatting for bilateral lower lobe ground-glass opacities.',
+    ],
+    sources: [],
+    messages: [],
+    customInstructions: {
+      goalPreset: 'default',
+      customText: '',
+      responseLength: 'default',
+    },
+    archiveMode: {
+      enabled: true,
+      modalityFilter: 'auto',
+    },
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 export function createSeedNotebooks(): Notebook[] {
   const now = new Date().toISOString();
   const source1 = createSourceRecord({
@@ -91,6 +120,7 @@ export function createSeedNotebooks(): Notebook[] {
   });
 
   return [
+    createArchiveDefaultNotebook(),
     {
       id: 'nb-sample-apollo',
       title: 'Apollo Retrieval Architecture & Postmortem',

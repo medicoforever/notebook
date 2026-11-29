@@ -228,6 +228,8 @@ export function ChatPanel({
   const selectedSources = notebook.sources.filter((s) => s.selected);
   const selectedCount = selectedSources.length;
   const totalSources = notebook.sources.length;
+  const archiveEnabled = Boolean(notebook.archiveMode?.enabled);
+  const hasAnyActiveGrounding = selectedCount > 0 || archiveEnabled;
   const instructionsSummary = getInstructionsSummaryLabel(notebook.customInstructions);
   const perSourceInstructionsCount = selectedSources.filter(
     (s) => s.customInstructions.trim().length > 0
@@ -251,7 +253,7 @@ export function ChatPanel({
       return;
     }
     const trimmed = input.trim();
-    if (!trimmed || isSending || selectedCount === 0) return;
+    if (!trimmed || isSending || !hasAnyActiveGrounding) return;
     setInput('');
     onSendMessage(trimmed);
   };
@@ -301,7 +303,7 @@ export function ChatPanel({
       </div>
 
       {/* Main Content Area */}
-      {totalSources === 0 ? (
+      {totalSources === 0 && !archiveEnabled ? (
         <div className="flex-1 flex flex-col items-center justify-center text-center px-6 py-12">
           <div className="w-12 h-12 rounded-2xl bg-[#E8F0FE] text-[#1A73E8] flex items-center justify-center mb-4">
             <FilePlus2 className="w-6 h-6" />
@@ -337,8 +339,13 @@ export function ChatPanel({
                     </h1>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
                       <span>
-                        {selectedCount} of {totalSources}{' '}
-                        {totalSources === 1 ? 'source' : 'sources'} selected
+                        {archiveEnabled
+                          ? `archive.db (${notebook.archiveMode?.modalityFilter === 'auto' ? 'Auto Route' : notebook.archiveMode?.modalityFilter})${
+                              totalSources > 0 ? ` + ${selectedCount}/${totalSources} sources` : ''
+                            }`
+                          : `${selectedCount} of ${totalSources} ${
+                              totalSources === 1 ? 'source' : 'sources'
+                            } selected`}
                       </span>
                       {instructionsSummary && (
                         <>
@@ -522,11 +529,13 @@ export function ChatPanel({
                         handleSubmit(e);
                       }
                     }}
-                    disabled={selectedCount === 0 || isSending}
+                    disabled={!hasAnyActiveGrounding || isSending}
                     placeholder={
-                      selectedCount === 0
-                        ? 'Select at least one source in the Sources panel to ask a question...'
-                        : 'Start typing your question...'
+                      !hasAnyActiveGrounding
+                        ? 'Select at least one source or enable archive.db to ask a question...'
+                        : archiveEnabled
+                          ? 'Enter raw findings or ask a clinical question across archive.db...'
+                          : 'Start typing your question...'
                     }
                     className="w-full resize-none bg-transparent text-[15px] text-slate-900 placeholder:text-slate-400 focus:outline-none leading-relaxed max-h-40 disabled:cursor-not-allowed"
                   />
@@ -538,7 +547,11 @@ export function ChatPanel({
                       className="tabular-nums font-medium whitespace-nowrap"
                       data-testid="active-source-count"
                     >
-                      {selectedCount} {selectedCount === 1 ? 'source' : 'sources'}
+                      {archiveEnabled
+                        ? `archive.db (${notebook.archiveMode?.modalityFilter === 'auto' ? 'Auto' : notebook.archiveMode?.modalityFilter})${
+                            selectedCount > 0 ? ` + ${selectedCount}` : ''
+                          }`
+                        : `${selectedCount} ${selectedCount === 1 ? 'source' : 'sources'}`}
                     </span>
 
                     {instructionsSummary && (
@@ -559,7 +572,7 @@ export function ChatPanel({
 
                   <button
                     type="submit"
-                    disabled={!input.trim() || selectedCount === 0 || isSending}
+                    disabled={!input.trim() || !hasAnyActiveGrounding || isSending}
                     aria-label="Send question"
                     className="w-9 h-9 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] disabled:bg-slate-200 disabled:text-slate-400 text-white flex items-center justify-center transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] focus-visible:ring-offset-1"
                   >

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Database,
   FileText,
   FileType2,
   Globe,
@@ -9,7 +10,12 @@ import {
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
-import type { ActiveCitationFocus, Source } from '../types/notebook';
+import type {
+  ActiveCitationFocus,
+  ArchiveModalityFilter,
+  ArchiveModeConfig,
+  Source,
+} from '../types/notebook';
 import { SourceViewer } from './SourceViewer';
 
 interface SourcesPanelProps {
@@ -17,6 +23,9 @@ interface SourcesPanelProps {
   inspectedSourceId: string | null;
   citationFocus: ActiveCitationFocus | null;
   loadingSourceGuideId?: string | null;
+  archiveMode?: ArchiveModeConfig;
+  onToggleArchiveEnabled?: (enabled: boolean) => void;
+  onChangeArchiveModality?: (modality: ArchiveModalityFilter) => void;
   onInspectSource: (sourceId: string | null) => void;
   onToggleSource: (sourceId: string) => void;
   onToggleAllSources: (selected: boolean) => void;
@@ -42,6 +51,9 @@ export function SourcesPanel({
   inspectedSourceId,
   citationFocus,
   loadingSourceGuideId = null,
+  archiveMode,
+  onToggleArchiveEnabled,
+  onChangeArchiveModality,
   onInspectSource,
   onToggleSource,
   onToggleAllSources,
@@ -122,6 +134,53 @@ export function SourcesPanel({
           Add sources
         </button>
 
+        {archiveMode && (
+          <div className="rounded-xl border border-[#1A73E8]/25 bg-[#F4F8FE] p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Database className="w-3.5 h-3.5 text-[#1A73E8] shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-800 truncate">
+                    Built-in archive.db
+                  </p>
+                  <p className="text-[10.5px] text-slate-500">
+                    ~1.89M reports · File Search
+                  </p>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={archiveMode.enabled}
+                onChange={(e) => onToggleArchiveEnabled?.(e.target.checked)}
+                aria-label="Enable built-in archive.db File Search source"
+                className="w-4 h-4 rounded border-slate-300 accent-[#1A73E8] cursor-pointer shrink-0"
+              />
+            </div>
+
+            {archiveMode.enabled && (
+              <div className="grid grid-cols-5 gap-1">
+                {(['auto', 'MRI', 'CT', 'US', 'ALL'] as ArchiveModalityFilter[]).map((mod) => {
+                  const active = archiveMode.modalityFilter === mod;
+                  return (
+                    <button
+                      key={mod}
+                      type="button"
+                      onClick={() => onChangeArchiveModality?.(mod)}
+                      className={`py-1 text-[10.5px] font-medium rounded-md border transition-colors ${
+                        active
+                          ? 'border-[#1A73E8] bg-white text-[#1A73E8] shadow-xs font-semibold'
+                          : 'border-transparent text-slate-600 hover:bg-white/70'
+                      }`}
+                    >
+                      {mod === 'auto' ? 'Auto' : mod === 'ALL' ? 'All' : mod}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         {sources.length >= 4 && (
           <div className="relative">
             <Search
@@ -170,11 +229,14 @@ export function SourcesPanel({
               <FileText className="w-5 h-5" />
             </div>
             <p className="text-sm font-medium text-slate-800 mb-1">
-              Saved sources will appear here
+              {archiveMode?.enabled
+                ? 'Built-in archive.db is active'
+                : 'Saved sources will appear here'}
             </p>
             <p className="text-xs text-slate-500 leading-relaxed max-w-[220px]">
-              Upload PDFs, Markdown, text files, website URLs, or pasted notes to ground
-              every answer.
+              {archiveMode?.enabled
+                ? 'You can ask queries immediately, or upload extra PDFs and notes here to combine them.'
+                : 'Upload PDFs, Markdown, text files, website URLs, or pasted notes to ground every answer.'}
             </p>
           </div>
         ) : filteredSources.length === 0 ? (

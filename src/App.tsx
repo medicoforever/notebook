@@ -8,6 +8,7 @@ import { TopBar } from './components/TopBar';
 import { createBlankNotebook } from './data/seedNotebooks';
 import type {
   ActiveCitationFocus,
+  ArchiveModalityFilter,
   ChatMessage,
   Citation,
   CustomInstructionsConfig,
@@ -285,7 +286,8 @@ export default function App() {
     priorMessages: ChatMessage[]
   ) => {
     const selectedSources = activeNotebook.sources.filter((s) => s.selected);
-    if (selectedSources.length === 0) return;
+    const archiveEnabled = Boolean(activeNotebook.archiveMode?.enabled);
+    if (selectedSources.length === 0 && !archiveEnabled) return;
 
     setIsSending(true);
     setStreamingContent('');
@@ -300,6 +302,7 @@ export default function App() {
         sources: selectedSources,
         customInstructions: activeNotebook.customInstructions,
         history: historyPayload,
+        archiveMode: activeNotebook.archiveMode,
         onStreamDelta: (partialText) => setStreamingContent(partialText),
       });
 
@@ -380,7 +383,31 @@ export default function App() {
     updateActiveNotebook((nb) => ({ ...nb, messages: [] }));
   };
 
+  const handleToggleArchiveEnabled = (enabled: boolean) => {
+    updateActiveNotebook((nb) => ({
+      ...nb,
+      archiveMode: {
+        enabled,
+        modalityFilter: nb.archiveMode?.modalityFilter ?? 'auto',
+      },
+    }));
+  };
+
+  const handleChangeArchiveModality = (modalityFilter: ArchiveModalityFilter) => {
+    updateActiveNotebook((nb) => ({
+      ...nb,
+      archiveMode: {
+        enabled: nb.archiveMode?.enabled ?? true,
+        modalityFilter,
+      },
+    }));
+  };
+
   const handleSelectCitation = (citation: Citation) => {
+    const target = activeNotebook.sources.find((s) => s.id === citation.sourceId);
+    if (!target) {
+      return;
+    }
     setIsSidebarCollapsed(false);
     setInspectedSourceId(citation.sourceId);
     setCitationFocus({
@@ -391,8 +418,7 @@ export default function App() {
       nonce: Date.now(),
     });
     setMobileView('sources');
-    const target = activeNotebook.sources.find((s) => s.id === citation.sourceId);
-    if (target && !target.sourceGuide) {
+    if (!target.sourceGuide) {
       void ensureSourceGuide(activeNotebook.id, target);
     }
   };
@@ -468,6 +494,9 @@ export default function App() {
               inspectedSourceId={inspectedSourceId}
               citationFocus={citationFocus}
               loadingSourceGuideId={loadingSourceGuideId}
+              archiveMode={activeNotebook.archiveMode}
+              onToggleArchiveEnabled={handleToggleArchiveEnabled}
+              onChangeArchiveModality={handleChangeArchiveModality}
               onInspectSource={handleInspectSource}
               onToggleSource={handleToggleSource}
               onToggleAllSources={handleToggleAllSources}

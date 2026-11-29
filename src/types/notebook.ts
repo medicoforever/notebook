@@ -66,6 +66,13 @@ export interface ChatMessage {
   error?: string;
 }
 
+export type ArchiveModalityFilter = 'auto' | 'MRI' | 'CT' | 'US' | 'ALL';
+
+export interface ArchiveModeConfig {
+  enabled: boolean;
+  modalityFilter: ArchiveModalityFilter;
+}
+
 export interface Notebook {
   id: string;
   title: string;
@@ -74,6 +81,7 @@ export interface Notebook {
   sources: Source[];
   messages: ChatMessage[];
   customInstructions: CustomInstructionsConfig;
+  archiveMode?: ArchiveModeConfig;
   createdAt: string;
   updatedAt: string;
 }
