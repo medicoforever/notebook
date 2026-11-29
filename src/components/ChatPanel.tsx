@@ -7,7 +7,6 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
-  FilePlus2,
   Key,
   PanelLeftOpen,
   RotateCcw,
@@ -23,6 +22,7 @@ import { MarkdownWithCitations } from './MarkdownWithCitations';
 
 interface ChatPanelProps {
   notebook: Notebook;
+  isLoadingSources?: boolean;
   isSending: boolean;
   streamingContent?: string;
   isSummarizing: boolean;
@@ -32,7 +32,6 @@ interface ChatPanelProps {
   onRetryLastError: (failedAssistantMsgId: string) => void;
   onClearChat: () => void;
   onOpenConfigureChat: () => void;
-  onOpenAddSource: () => void;
   onSelectCitation: (citation: Citation) => void;
   onRefreshSummary: () => void;
   apiKeyCount?: number;
@@ -207,6 +206,7 @@ function AssistantMessageCard({
 
 export function ChatPanel({
   notebook,
+  isLoadingSources = false,
   isSending,
   streamingContent = '',
   isSummarizing,
@@ -216,7 +216,6 @@ export function ChatPanel({
   onRetryLastError,
   onClearChat,
   onOpenConfigureChat,
-  onOpenAddSource,
   onSelectCitation,
   onRefreshSummary,
   apiKeyCount = 0,
@@ -305,25 +304,29 @@ export function ChatPanel({
       </div>
 
       {/* Main Content Area */}
-      {totalSources === 0 && !archiveEnabled ? (
+      {isLoadingSources && totalSources === 0 && !archiveEnabled ? (
+        <div className="flex-1 flex flex-col items-center justify-center text-center px-6 py-12">
+          <div className="w-12 h-12 rounded-2xl bg-[#E8F0FE] text-[#1A73E8] flex items-center justify-center mb-4 animate-pulse">
+            <BookMarked className="w-6 h-6" />
+          </div>
+          <h1 className="text-lg font-semibold text-slate-900 mb-1">
+            Loading {notebook.title}...
+          </h1>
+          <p className="text-sm text-slate-500">
+            Fetching curated radiology templates and exemplar reports...
+          </p>
+        </div>
+      ) : totalSources === 0 && !archiveEnabled ? (
         <div className="flex-1 flex flex-col items-center justify-center text-center px-6 py-12">
           <div className="w-12 h-12 rounded-2xl bg-[#E8F0FE] text-[#1A73E8] flex items-center justify-center mb-4">
-            <FilePlus2 className="w-6 h-6" />
+            <BookMarked className="w-6 h-6" />
           </div>
           <h1 className="text-xl font-semibold text-slate-900 mb-2">
-            Add a source to get started
+            {notebook.title}
           </h1>
-          <p className="text-sm text-slate-500 max-w-md leading-relaxed mb-6">
-            Upload PDFs, text files, website URLs, or pasted notes. Every answer stays
-            strictly grounded in your selected sources with inline citations.
+          <p className="text-sm text-slate-500 max-w-md leading-relaxed">
+            This notebook has no active built-in sources. Select another curated specialty notebook from the top bar.
           </p>
-          <button
-            type="button"
-            onClick={onOpenAddSource}
-            className="px-5 py-2.5 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white text-sm font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] focus-visible:ring-offset-2"
-          >
-            Upload a source
-          </button>
         </div>
       ) : (
         <>
@@ -387,7 +390,7 @@ export function ChatPanel({
                     <button
                       type="button"
                       onClick={onRefreshSummary}
-                      disabled={selectedCount === 0}
+                      disabled={!hasAnyActiveGrounding}
                       className="text-xs font-medium text-slate-500 hover:text-[#1A73E8] transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] rounded"
                     >
                       Refresh source overview
@@ -399,7 +402,7 @@ export function ChatPanel({
                     <button
                       type="button"
                       onClick={onRefreshSummary}
-                      disabled={selectedCount === 0}
+                      disabled={!hasAnyActiveGrounding}
                       className="text-xs font-medium text-[#1A73E8] hover:underline disabled:opacity-40"
                     >
                       Generate overview
@@ -419,7 +422,7 @@ export function ChatPanel({
                           <button
                             key={idx}
                             type="button"
-                            disabled={isSending || selectedCount === 0}
+                            disabled={isSending || !hasAnyActiveGrounding}
                             onClick={() => onSendMessage(question)}
                             className="text-left px-4 py-2.5 rounded-xl border border-slate-200 bg-[#F8FAFC] hover:bg-[#E8F0FE]/50 hover:border-[#1A73E8]/40 text-sm text-slate-800 transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
                           >

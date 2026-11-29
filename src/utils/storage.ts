@@ -1,86 +1,47 @@
-import type { Notebook } from '../types/notebook';
+import type {
+  ArchiveModeConfig,
+  ChatMessage,
+  CustomInstructionsConfig,
+  Notebook,
+} from '../types/notebook';
 import {
-  createArchiveDefaultNotebook,
-  createSeedNotebooks,
-} from '../data/seedNotebooks';
-import { DEFAULT_ARCHIVE_NOTEBOOK_ID } from '../data/archiveStores';
+  BUILTIN_NOTEBOOK_CATALOG,
+  instantiateCatalogNotebooks,
+} from '../data/notebookCatalog';
 
-const STORAGE_KEY = 'sourcenotebook_state_v1';
-const ARCHIVE_DELETED_FLAG = 'sourcenotebook_archive_deleted_v1';
-const ARCHIVE_ACTIVE_MIGRATED_FLAG = 'sourcenotebook_archive_active_v2';
+const WORKSPACE_STORAGE_KEY_V2 = 'sourcenotebook_workspace_v2';
+const LEGACY_STORAGE_KEY_V1 = 'sourcenotebook_state_v1';
 
-export function markArchiveNotebookDeleted(): void {
-  try {
-    window.localStorage.setItem(ARCHIVE_DELETED_FLAG, 'true');
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-function normalizeArchiveFields(notebooks: Notebook[]): Notebook[] {
-  return notebooks.map((n) =>
-    n.archiveMode
-      ? n
-      : {
-          ...n,
-          archiveMode: {
-            enabled: n.id === DEFAULT_ARCHIVE_NOTEBOOK_ID,
-            modalityFilter: 'auto',
-          },
-        }
-  );
-}
-
-function ensureArchiveDefaultInState(state: PersistedState): PersistedState {
-  try {
-    const normalized = normalizeArchiveFields(state.notebooks);
-    const userDeleted = window.localStorage.getItem(ARCHIVE_DELETED_FLAG) === 'true';
-    const hasArchive = normalized.some((n) => n.id === DEFAULT_ARCHIVE_NOTEBOOK_ID);
-    const activeMigrated = window.localStorage.getItem(ARCHIVE_ACTIVE_MIGRATED_FLAG) === 'true';
-
-    if (hasArchive) {
-      if (!activeMigrated) {
-        window.localStorage.setItem(ARCHIVE_ACTIVE_MIGRATED_FLAG, 'true');
-        if (state.activeNotebookId === 'nb-sample-apollo') {
-          return {
-            notebooks: normalized,
-            activeNotebookId: DEFAULT_ARCHIVE_NOTEBOOK_ID,
-          };
-        }
-      }
-      return {
-        notebooks: normalized,
-        activeNotebookId: state.activeNotebookId,
-      };
-    }
-
-    if (!userDeleted) {
-      window.localStorage.setItem(ARCHIVE_ACTIVE_MIGRATED_FLAG, 'true');
-      const archiveNb = createArchiveDefaultNotebook();
-      return {
-        notebooks: [archiveNb, ...normalized],
-        activeNotebookId: archiveNb.id,
-      };
-    }
-    return {
-      notebooks: normalized,
-      activeNotebookId: state.activeNotebookId,
-    };
-  } catch {
-    // Ignore storage errors
-  }
-  return state;
-}
 const IDB_NAME = 'SourceNotebookDB';
-const IDB_VERSION = 3;
+const IDB_VERSION = 4;
 const IDB_STORE = 'state';
+const IDB_WORKSPACE_STORE = 'workspace';
 const IDB_EMBEDDINGS_STORE = 'embeddings';
 const IDB_PDF_BLOBS_STORE = 'pdfBlobs';
-const IDB_KEY = 'notebook_state_v1';
+const IDB_WORKSPACE_KEY = 'workspace_v2';
+
+export interface PersistedNotebookUserState {
+  messages: ChatMessage[];
+  customInstructions?: CustomInstructionsConfig;
+  archiveMode?: ArchiveModeConfig;
+  deselectedSourceIds?: string[];
+  summary?: string;
+  updatedAt?: string;
+}
+
+export interface PersistedWorkspaceV2 {
+  version: 2;
+  activeNotebookId: string;
+  byNotebookId: Record<string, PersistedNotebookUserState>;
+}
 
 export interface PersistedState {
   notebooks: Notebook[];
   activeNotebookId: string;
+}
+
+function defaultActiveNotebookId(): string {
+  return BUILTIN_NOTEBOOK_CATALOG[0]?.id ?? 'nb-mri-knee';
 }
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -95,6 +56,9 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(IDB_STORE)) {
         db.createObjectStore(IDB_STORE);
       }
+      if (!db.objectStoreNames.contains(IDB_WORKSPACE_STORE)) {
+        db.createObjectStore(IDB_WORKSPACE_STORE);
+      }
       if (!db.objectStoreNames.contains(IDB_EMBEDDINGS_STORE)) {
         db.createObjectStore(IDB_EMBEDDINGS_STORE);
       }
@@ -107,60 +71,69 @@ function openDatabase(): Promise<IDBDatabase> {
   });
 }
 
-export async function savePdfBlobToIDB(
-  sourceId: string,
-  buffer: ArrayBuffer
-): Promise<void> {
-  try {
-    const db = await openDatabase();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(IDB_PDF_BLOBS_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_PDF_BLOBS_STORE);
-      store.put(buffer.slice(0), sourceId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
-  } catch {
-    // Ignore IDB write errors cleanly
-  }
-}
-
-export async function loadPdfBlobFromIDB(
-  sourceId: string
-): Promise<ArrayBuffer | null> {
-  try {
-    const db = await openDatabase();
-    return await new Promise<ArrayBuffer | null>((resolve) => {
-      const tx = db.transaction(IDB_PDF_BLOBS_STORE, 'readonly');
-      const store = tx.objectStore(IDB_PDF_BLOBS_STORE);
-      const req = store.get(sourceId);
-      req.onsuccess = () => {
-        if (req.result instanceof ArrayBuffer) {
-          resolve(req.result);
-        } else {
-          resolve(null);
-        }
+export function extractWorkspaceV2(
+  notebooks: Notebook[],
+  activeNotebookId: string
+): PersistedWorkspaceV2 {
+  const byNotebookId: Record<string, PersistedNotebookUserState> = {};
+  for (const nb of notebooks) {
+    const deselected = nb.sources.filter((s) => !s.selected).map((s) => s.id);
+    const hasCustom =
+      nb.customInstructions.goalPreset !== 'default' ||
+      nb.customInstructions.customText.trim().length > 0 ||
+      nb.customInstructions.responseLength !== 'default';
+    const hasArchiveOverride = Boolean(nb.archiveMode?.enabled);
+    if (nb.messages.length > 0 || deselected.length > 0 || hasCustom || hasArchiveOverride) {
+      byNotebookId[nb.id] = {
+        messages: nb.messages,
+        customInstructions: nb.customInstructions,
+        archiveMode: nb.archiveMode,
+        deselectedSourceIds: deselected,
+        updatedAt: nb.updatedAt,
       };
-      req.onerror = () => resolve(null);
-    });
-  } catch {
-    return null;
+    }
   }
+  return {
+    version: 2,
+    activeNotebookId,
+    byNotebookId,
+  };
 }
 
-export async function deletePdfBlobFromIDB(sourceId: string): Promise<void> {
-  try {
-    const db = await openDatabase();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(IDB_PDF_BLOBS_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_PDF_BLOBS_STORE);
-      store.delete(sourceId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
-  } catch {
-    // Ignore IDB delete errors
-  }
+export function mergeCatalogWithWorkspace(
+  workspace: Partial<PersistedWorkspaceV2> | null | undefined
+): PersistedState & { deselectedByNotebookId: Record<string, string[]> } {
+  const baseNotebooks = instantiateCatalogNotebooks();
+  const validIds = new Set(baseNotebooks.map((n) => n.id));
+  const byId = workspace?.byNotebookId ?? {};
+  const deselectedByNotebookId: Record<string, string[]> = {};
+
+  const merged = baseNotebooks.map((nb) => {
+    const saved = byId[nb.id];
+    if (!saved) return nb;
+    if (Array.isArray(saved.deselectedSourceIds) && saved.deselectedSourceIds.length > 0) {
+      deselectedByNotebookId[nb.id] = saved.deselectedSourceIds;
+    }
+    return {
+      ...nb,
+      summary: saved.summary || nb.summary,
+      messages: Array.isArray(saved.messages) ? saved.messages : [],
+      customInstructions: saved.customInstructions ?? nb.customInstructions,
+      archiveMode: saved.archiveMode ?? nb.archiveMode,
+      updatedAt: saved.updatedAt ?? nb.updatedAt,
+    };
+  });
+
+  const activeNotebookId =
+    workspace?.activeNotebookId && validIds.has(workspace.activeNotebookId)
+      ? workspace.activeNotebookId
+      : defaultActiveNotebookId();
+
+  return {
+    notebooks: merged,
+    activeNotebookId,
+    deselectedByNotebookId,
+  };
 }
 
 export async function loadEmbeddingsBatchFromIDB(
@@ -215,75 +188,82 @@ export async function saveEmbeddingsBatchToIDB(
   }
 }
 
-export async function loadNotebookStateAsync(): Promise<PersistedState | null> {
+export async function loadWorkspaceStateAsync(): Promise<
+  (PersistedState & { deselectedByNotebookId: Record<string, string[]> }) | null
+> {
   try {
     const db = await openDatabase();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const store = tx.objectStore(IDB_STORE);
-      const getReq = store.get(IDB_KEY);
-      getReq.onsuccess = () => {
-        const val = getReq.result as Partial<PersistedState> | undefined;
-        if (val && Array.isArray(val.notebooks) && val.notebooks.length > 0) {
-          const validActive = val.notebooks.some((n) => n.id === val.activeNotebookId)
-            ? (val.activeNotebookId as string)
-            : val.notebooks[0].id;
-          resolve(ensureArchiveDefaultInState({ notebooks: val.notebooks, activeNotebookId: validActive }));
-        } else {
-          resolve(null);
-        }
+    const raw = await new Promise<Partial<PersistedWorkspaceV2> | null>((resolve) => {
+      if (!db.objectStoreNames.contains(IDB_WORKSPACE_STORE)) {
+        resolve(null);
+        return;
+      }
+      const tx = db.transaction(IDB_WORKSPACE_STORE, 'readonly');
+      const store = tx.objectStore(IDB_WORKSPACE_STORE);
+      const req = store.get(IDB_WORKSPACE_KEY);
+      req.onsuccess = () => {
+        resolve((req.result as Partial<PersistedWorkspaceV2> | undefined) ?? null);
       };
-      getReq.onerror = () => reject(getReq.error);
+      req.onerror = () => resolve(null);
     });
-  } catch {
-    return null;
-  }
-}
-
-export async function saveNotebookStateAsync(state: PersistedState): Promise<void> {
-  try {
-    const db = await openDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_STORE);
-      const putReq = store.put(state, IDB_KEY);
-      putReq.onsuccess = () => resolve();
-      putReq.onerror = () => reject(putReq.error);
-    });
-  } catch {
-    // Fallback to localStorage if IndexedDB fails
-  }
-
-  // Also try localStorage for small states; silently skip if >5MB quota
-  try {
-    const serialized = JSON.stringify(state);
-    if (serialized.length < 3_500_000) {
-      window.localStorage.setItem(STORAGE_KEY, serialized);
+    if (raw && raw.version === 2) {
+      return mergeCatalogWithWorkspace(raw);
     }
   } catch {
-    // Ignore localStorage quota exceeded cleanly since IndexedDB holds large PDFs.
+    // Ignore IDB read errors
+  }
+  return null;
+}
+
+export async function saveWorkspaceStateAsync(
+  notebooks: Notebook[],
+  activeNotebookId: string
+): Promise<void> {
+  const payload = extractWorkspaceV2(notebooks, activeNotebookId);
+  try {
+    const serialized = JSON.stringify(payload);
+    if (serialized.length < 3_500_000) {
+      window.localStorage.setItem(WORKSPACE_STORAGE_KEY_V2, serialized);
+    }
+  } catch {
+    // Ignore localStorage quota errors
+  }
+
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(IDB_WORKSPACE_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_WORKSPACE_STORE);
+      store.put(payload, IDB_WORKSPACE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB write errors
   }
 }
 
-export function loadNotebookState(): PersistedState {
+export function loadWorkspaceState(): PersistedState & {
+  deselectedByNotebookId: Record<string, string[]>;
+} {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<PersistedState>;
-      if (Array.isArray(parsed.notebooks) && parsed.notebooks.length > 0) {
-        const validActive = parsed.notebooks.some((n) => n.id === parsed.activeNotebookId)
-          ? (parsed.activeNotebookId as string)
-          : parsed.notebooks[0].id;
-        return ensureArchiveDefaultInState({ notebooks: parsed.notebooks, activeNotebookId: validActive });
+    const rawV2 = window.localStorage.getItem(WORKSPACE_STORAGE_KEY_V2);
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2) as Partial<PersistedWorkspaceV2>;
+      if (parsed && parsed.version === 2) {
+        return mergeCatalogWithWorkspace(parsed);
       }
     }
+    // Clear giant legacy v1 localStorage cache cleanly so space stays free
+    if (window.localStorage.getItem(LEGACY_STORAGE_KEY_V1)) {
+      window.localStorage.removeItem(LEGACY_STORAGE_KEY_V1);
+    }
   } catch {
-    // Fall back to deterministic seed notebooks if storage is corrupted or unavailable.
+    // Fall back to fresh catalog
   }
-  const seed = createSeedNotebooks();
-  return { notebooks: seed, activeNotebookId: seed[0].id };
+  return mergeCatalogWithWorkspace(null);
 }
 
-export function saveNotebookState(state: PersistedState): void {
-  void saveNotebookStateAsync(state);
+export function saveWorkspaceState(notebooks: Notebook[], activeNotebookId: string): void {
+  void saveWorkspaceStateAsync(notebooks, activeNotebookId);
 }

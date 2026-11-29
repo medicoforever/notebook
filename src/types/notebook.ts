@@ -76,6 +76,11 @@ export interface ArchiveModeConfig {
 export interface Notebook {
   id: string;
   title: string;
+  category?: string;
+  sourceCount?: number;
+  reportCount?: number;
+  charCount?: number;
+  dataPath?: string;
   summary: string;
   suggestedQuestions: string[];
   sources: Source[];

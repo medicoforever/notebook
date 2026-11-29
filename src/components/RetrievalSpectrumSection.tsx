@@ -86,7 +86,7 @@ export function RetrievalSpectrumSection({
           whenToUse:
             'Use manual values when you want explicit control over Stage-1 shortlist size, finding cap, context budget, neighbor continuity, or RRF balance.',
           outputImpact:
-            'Every knob below takes effect immediately on your next query (Chunk Size applies to newly uploaded sources).',
+            'Every knob below takes effect immediately on your next query.',
         }
       : RETRIEVAL_SPECTRUM_PRESETS[tuning.preset];
 
@@ -446,37 +446,6 @@ export function RetrievalSpectrumSection({
                 Below this total character count, RAG is bypassed and 100% of selected text is sent verbatim.
               </p>
             </div>
-          </div>
-
-          {/* 9. Passage Chunk Size (for new uploads) */}
-          <div className="rounded-lg bg-white border border-slate-200 p-2.5 space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-800">
-                9. Upload Chunk Size (New Sources Only)
-              </span>
-              <span className="font-mono font-semibold text-[#1A73E8] tabular-nums">
-                {tuning.passageChunkSize} chars/chunk
-              </span>
-            </div>
-            <div className="grid grid-cols-4 gap-1.5">
-              {([600, 900, 1200, 1500] as const).map((sz) => (
-                <button
-                  key={sz}
-                  type="button"
-                  onClick={() => updateCustomField('passageChunkSize', sz)}
-                  className={`py-1 px-2 rounded-md border text-[11px] font-medium tabular-nums transition-colors ${
-                    tuning.passageChunkSize === sz
-                      ? 'border-[#1A73E8] bg-[#E8F0FE] text-[#1A73E8]'
-                      : 'border-slate-200 text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  {sz}
-                </button>
-              ))}
-            </div>
-            <p className="text-[11px] text-slate-600 leading-snug">
-              <strong>Effect:</strong> Controls paragraph split length when uploading new PDFs/files. <strong>900</strong> highlights tight citations cleanly; <strong>1200–1500</strong> keeps whole report templates together and reduces API embedding calls for 50+ PDF notebooks.
-            </p>
           </div>
         </div>
       )}

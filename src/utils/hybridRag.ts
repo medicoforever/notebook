@@ -125,6 +125,11 @@ export function extractRetrievalQuery(rawQuery: string): string {
  */
 export function decomposeClinicalFindings(rawQuery: string, maxSubQueries = 20): string[] {
   const distilled = extractRetrievalQuery(rawQuery);
+  const examHeaderMatch = distilled.match(
+    /\b((?:MRI|CT|USG|ULTRASOUND|HRCT|X-?RAY|PET)\s+[A-Z0-9\-\/\s]{3,42})/i
+  );
+  const examTag = examHeaderMatch ? examHeaderMatch[1].trim() : '';
+
   const lines = distilled
     .split(/\n+/)
     .map((l) =>
@@ -139,8 +144,13 @@ export function decomposeClinicalFindings(rawQuery: string, maxSubQueries = 20):
         !/^(?:MRI SCAN OF|Technique\s*[-:]|MRI right|MRI left)/i.test(l)
     );
 
+  const scopeLine = (l: string) =>
+    examTag && !l.toLowerCase().includes(examTag.toLowerCase().split(' ')[0])
+      ? `${l} (${examTag})`
+      : l;
+
   if (lines.length >= 3) {
-    return lines.slice(0, maxSubQueries);
+    return lines.slice(0, maxSubQueries).map(scopeLine);
   }
 
   // Also split long single-paragraph queries on sentence boundaries if > 240 chars
@@ -159,7 +169,7 @@ export function decomposeClinicalFindings(rawQuery: string, maxSubQueries = 20):
           !/^(?:MRI SCAN OF|Technique\s*[-:]|MRI right|MRI left)/i.test(s)
       );
     if (sentences.length >= 3) {
-      return sentences.slice(0, maxSubQueries);
+      return sentences.slice(0, maxSubQueries).map(scopeLine);
     }
   }
 
@@ -462,13 +472,17 @@ export function selectMultiFindingPassages(params: {
     if (pick) tryAdd(pick.cand.sourceIndex, pick.cand.passageIndex);
   }
 
-  // Pass 2: Expand +/- neighbor passages around rank-0 hits + add rank-1 hits
+  // Pass 2: Expand +/- neighbor passages around rank-0 hits (skip disconnected File Search chunks)
   for (let sqIdx = 0; sqIdx < perSubQueryRanked.length; sqIdx++) {
     const pick0 = perSubQueryRanked[sqIdx][0];
     if (pick0 && neighborWindow > 0) {
-      for (let offset = 1; offset <= neighborWindow; offset++) {
-        tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex - offset);
-        tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex + offset);
+      const srcObj = selectedSources[pick0.cand.sourceIndex];
+      const isVirtualFsChunk = Boolean(srcObj?.title?.startsWith('Archive · '));
+      if (!isVirtualFsChunk) {
+        for (let offset = 1; offset <= neighborWindow; offset++) {
+          tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex - offset);
+          tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex + offset);
+        }
       }
     }
     const pick1 = perSubQueryRanked[sqIdx][1];

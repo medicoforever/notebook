@@ -1,11 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AddSourceModal } from './components/AddSourceModal';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfigureChatModal } from './components/ConfigureChatModal';
 import { SourcesPanel } from './components/SourcesPanel';
 import { TopBar } from './components/TopBar';
-import { createBlankNotebook } from './data/seedNotebooks';
+import { DEFAULT_ARCHIVE_NOTEBOOK_ID } from './data/archiveStores';
+import { loadBuiltinNotebookSources } from './data/notebookCatalog';
 import type {
   ActiveCitationFocus,
   ArchiveModalityFilter,
@@ -15,13 +15,10 @@ import type {
   Notebook,
   Source,
 } from './types/notebook';
-import { DEFAULT_ARCHIVE_NOTEBOOK_ID } from './data/archiveStores';
 import {
-  deletePdfBlobFromIDB,
-  loadNotebookState,
-  loadNotebookStateAsync,
-  markArchiveNotebookDeleted,
-  saveNotebookState,
+  loadWorkspaceState,
+  loadWorkspaceStateAsync,
+  saveWorkspaceState,
 } from './utils/storage';
 import {
   getStoredApiKeys,
@@ -35,7 +32,11 @@ import {
 } from './services/geminiClient';
 
 export default function App() {
-  const initialState = useMemo(() => loadNotebookState(), []);
+  const initialState = useMemo(() => loadWorkspaceState(), []);
+  const deselectedByNbRef = useRef<Record<string, string[]>>(
+    initialState.deselectedByNotebookId
+  );
+
   const [notebooks, setNotebooks] = useState<Notebook[]>(initialState.notebooks);
   const [activeNotebookId, setActiveNotebookId] = useState<string>(
     initialState.activeNotebookId
@@ -43,7 +44,6 @@ export default function App() {
 
   const [inspectedSourceId, setInspectedSourceId] = useState<string | null>(null);
   const [citationFocus, setCitationFocus] = useState<ActiveCitationFocus | null>(null);
-  const [isAddSourceOpen, setIsAddSourceOpen] = useState(false);
   const [isConfigureChatOpen, setIsConfigureChatOpen] = useState(false);
   const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
   const [apiKeyCount, setApiKeyCount] = useState(() => getStoredApiKeys().length);
@@ -53,6 +53,7 @@ export default function App() {
   });
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [mobileView, setMobileView] = useState<'sources' | 'chat'>('chat');
+  const [isLoadingSources, setIsLoadingSources] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
   const [isSummarizing, setIsSummarizing] = useState(false);
@@ -64,8 +65,9 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    void loadNotebookStateAsync().then((idbState) => {
+    void loadWorkspaceStateAsync().then((idbState) => {
       if (!cancelled && idbState) {
+        deselectedByNbRef.current = idbState.deselectedByNotebookId;
         setNotebooks(idbState.notebooks);
         setActiveNotebookId(idbState.activeNotebookId);
       }
@@ -80,8 +82,50 @@ export default function App() {
 
   useEffect(() => {
     if (!hasHydratedIdb) return;
-    saveNotebookState({ notebooks, activeNotebookId: activeNotebook.id });
+    saveWorkspaceState(notebooks, activeNotebook.id);
   }, [notebooks, activeNotebook.id, hasHydratedIdb]);
+
+  // Lazy-load curated sources for the currently active notebook on demand
+  useEffect(() => {
+    const nbId = activeNotebook.id;
+    const dataPath = activeNotebook.dataPath;
+    if (!dataPath || activeNotebook.sources.length > 0) {
+      setIsLoadingSources(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingSources(true);
+
+    void loadBuiltinNotebookSources(nbId)
+      .then((loadedSources) => {
+        if (cancelled) return;
+        const deselected = new Set(deselectedByNbRef.current[nbId] ?? []);
+        const applied = loadedSources.map((s) => ({
+          ...s,
+          selected: !deselected.has(s.id),
+        }));
+        setNotebooks((prev) =>
+          prev.map((nb) =>
+            nb.id === nbId && nb.sources.length === 0
+              ? { ...nb, sources: applied }
+              : nb
+          )
+        );
+      })
+      .catch((err) => {
+        console.error('[Catalog] Failed to load notebook sources:', err);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingSources(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNotebook.id, activeNotebook.dataPath, activeNotebook.sources.length]);
 
   const updateActiveNotebook = useCallback(
     (updater: (notebook: Notebook) => Notebook) => {
@@ -190,101 +234,32 @@ export default function App() {
     setCitationFocus(null);
   };
 
-  const handleCreateNotebook = () => {
-    const nb = createBlankNotebook(`Untitled notebook ${notebooks.length + 1}`);
-    setNotebooks((prev) => [nb, ...prev]);
-    setActiveNotebookId(nb.id);
-    setInspectedSourceId(null);
-    setCitationFocus(null);
-    setMobileView('chat');
-  };
-
-  const handleDeleteNotebook = (id: string) => {
-    if (notebooks.length <= 1) return;
-    if (id === DEFAULT_ARCHIVE_NOTEBOOK_ID) {
-      markArchiveNotebookDeleted();
-    }
-    const doomed = notebooks.find((n) => n.id === id);
-    if (doomed) {
-      for (const s of doomed.sources) {
-        if (s.type === 'pdf') {
-          void deletePdfBlobFromIDB(s.id);
-        }
-      }
-    }
-    const remaining = notebooks.filter((n) => n.id !== id);
-    setNotebooks(remaining);
-    if (activeNotebookId === id) {
-      setActiveNotebookId(remaining[0].id);
-      setInspectedSourceId(null);
-      setCitationFocus(null);
-    }
-  };
-
-  const handleRenameNotebook = (title: string) => {
-    updateActiveNotebook((nb) => ({ ...nb, title }));
-  };
-
-  const handleAddSources = (newSources: Source[]) => {
-    const nextSources = [...activeNotebook.sources, ...newSources];
-    const shouldAutoTitle =
-      activeNotebook.sources.length === 0 &&
-      activeNotebook.title.startsWith('Untitled notebook') &&
-      newSources[0]?.title;
-
-    updateActiveNotebook((nb) => ({
-      ...nb,
-      title: shouldAutoTitle ? newSources[0].title.slice(0, 80) : nb.title,
-      sources: nextSources,
-    }));
-
-    void refreshNotebookSummary(activeNotebook.id, nextSources);
-  };
-
   const handleToggleSource = (sourceId: string) => {
-    updateActiveNotebook((nb) => ({
-      ...nb,
-      sources: nb.sources.map((s) =>
+    updateActiveNotebook((nb) => {
+      const nextSources = nb.sources.map((s) =>
         s.id === sourceId ? { ...s, selected: !s.selected } : s
-      ),
-    }));
+      );
+      deselectedByNbRef.current[nb.id] = nextSources
+        .filter((s) => !s.selected)
+        .map((s) => s.id);
+      return {
+        ...nb,
+        sources: nextSources,
+      };
+    });
   };
 
   const handleToggleAllSources = (selected: boolean) => {
-    updateActiveNotebook((nb) => ({
-      ...nb,
-      sources: nb.sources.map((s) => ({ ...s, selected })),
-    }));
-  };
-
-  const handleRemoveSource = (sourceId: string) => {
-    void deletePdfBlobFromIDB(sourceId);
-    updateActiveNotebook((nb) => ({
-      ...nb,
-      sources: nb.sources.filter((s) => s.id !== sourceId),
-    }));
-    if (inspectedSourceId === sourceId) {
-      setInspectedSourceId(null);
-      setCitationFocus(null);
-    }
-  };
-
-  const handleUpdateSourceInstructions = (sourceId: string, instructions: string) => {
-    updateActiveNotebook((nb) => ({
-      ...nb,
-      sources: nb.sources.map((s) =>
-        s.id === sourceId ? { ...s, customInstructions: instructions } : s
-      ),
-    }));
-  };
-
-  const handleRenameSource = (sourceId: string, newTitle: string) => {
-    updateActiveNotebook((nb) => ({
-      ...nb,
-      sources: nb.sources.map((s) =>
-        s.id === sourceId ? { ...s, title: newTitle } : s
-      ),
-    }));
+    updateActiveNotebook((nb) => {
+      const nextSources = nb.sources.map((s) => ({ ...s, selected }));
+      deselectedByNbRef.current[nb.id] = selected
+        ? []
+        : nextSources.map((s) => s.id);
+      return {
+        ...nb,
+        sources: nextSources,
+      };
+    });
   };
 
   const handleSaveCustomInstructions = (nextConfig: CustomInstructionsConfig) => {
@@ -441,6 +416,10 @@ export default function App() {
     activeNotebook.customInstructions.responseLength !== 'default';
 
   const selectedSourcesCount = activeNotebook.sources.filter((s) => s.selected).length;
+  const totalSourcesCount =
+    activeNotebook.sources.length > 0
+      ? activeNotebook.sources.length
+      : activeNotebook.sourceCount ?? 0;
 
   return (
     <div className="h-dvh flex flex-col bg-[#F6F8FC] overflow-hidden">
@@ -448,9 +427,6 @@ export default function App() {
         notebooks={notebooks}
         activeNotebook={activeNotebook}
         onSelectNotebook={handleSelectNotebook}
-        onCreateNotebook={handleCreateNotebook}
-        onRenameNotebook={handleRenameNotebook}
-        onDeleteNotebook={handleDeleteNotebook}
         onOpenConfigureChat={() => setIsConfigureChatOpen(true)}
         hasCustomInstructions={hasCustomInstructions}
         apiKeyCount={apiKeyCount}
@@ -476,7 +452,7 @@ export default function App() {
                 : 'text-slate-600'
             }`}
           >
-            Sources ({selectedSourcesCount}/{activeNotebook.sources.length})
+            Sources ({selectedSourcesCount}/{totalSourcesCount})
           </button>
           <button
             type="button"
@@ -505,19 +481,17 @@ export default function App() {
           >
             <SourcesPanel
               sources={activeNotebook.sources}
+              isLoadingSources={isLoadingSources}
               inspectedSourceId={inspectedSourceId}
               citationFocus={citationFocus}
               loadingSourceGuideId={loadingSourceGuideId}
               archiveMode={activeNotebook.archiveMode}
+              showArchiveToggle={activeNotebook.id === DEFAULT_ARCHIVE_NOTEBOOK_ID}
               onToggleArchiveEnabled={handleToggleArchiveEnabled}
               onChangeArchiveModality={handleChangeArchiveModality}
               onInspectSource={handleInspectSource}
               onToggleSource={handleToggleSource}
               onToggleAllSources={handleToggleAllSources}
-              onRemoveSource={handleRemoveSource}
-              onUpdateSourceInstructions={handleUpdateSourceInstructions}
-              onRenameSource={handleRenameSource}
-              onOpenAddSource={() => setIsAddSourceOpen(true)}
               onCollapsePanel={() => setIsSidebarCollapsed(true)}
             />
           </div>
@@ -531,6 +505,7 @@ export default function App() {
         >
           <ChatPanel
             notebook={activeNotebook}
+            isLoadingSources={isLoadingSources}
             isSending={isSending}
             streamingContent={streamingContent}
             isSummarizing={isSummarizing}
@@ -540,7 +515,6 @@ export default function App() {
             onRetryLastError={handleRetryLastError}
             onClearChat={handleClearChat}
             onOpenConfigureChat={() => setIsConfigureChatOpen(true)}
-            onOpenAddSource={() => setIsAddSourceOpen(true)}
             onSelectCitation={handleSelectCitation}
             onRefreshSummary={() =>
               void refreshNotebookSummary(activeNotebook.id, activeNotebook.sources)
@@ -551,12 +525,6 @@ export default function App() {
           />
         </div>
       </div>
-
-      <AddSourceModal
-        isOpen={isAddSourceOpen}
-        onClose={() => setIsAddSourceOpen(false)}
-        onAddSources={handleAddSources}
-      />
 
       <ConfigureChatModal
         isOpen={isConfigureChatOpen}

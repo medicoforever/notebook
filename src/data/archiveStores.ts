@@ -177,10 +177,22 @@ export function selectArchiveStoresForQuery(
   const wantsCt = /\b(ct\b|hrct|ncct|cect|ct\s+scan|hounsfield|hemorrhage|haemorrhage|subdural|extradural|atelectasis)\b/i.test(q);
   const wantsUs = /\b(usg|ultrasound|sonogram|doppler|tvs|tiffa|anomaly|gestational|nt\s+scan|emt\b|echotexture|echoes)\b/i.test(q);
 
+  if (modalityFilter === 'auto') {
+    const activeMods: Array<'MRI' | 'CT' | 'US'> = [];
+    if (wantsMri) activeMods.push('MRI');
+    if (wantsCt) activeMods.push('CT');
+    if (wantsUs) activeMods.push('US');
+    if (activeMods.length > 0) {
+      candidates = candidates.filter((s) => activeMods.includes(s.modality));
+    }
+  }
+
   const scored = candidates.map((store) => {
     let score = 0;
     for (const kw of store.keywords) {
-      if (q.includes(kw)) {
+      const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const rx = new RegExp(`\\b${escaped}`, 'i');
+      if (rx.test(q)) {
         score += kw.length > 5 ? 4 : 2;
       }
     }
@@ -196,6 +208,8 @@ export function selectArchiveStoresForQuery(
   });
 
   scored.sort((a, b) => b.score - a.score);
+  const positive = scored.filter((x) => x.score > 0);
+  const pool = positive.length > 0 ? positive : scored.slice(0, 1);
   const limit = modalityFilter === 'ALL' ? Math.max(maxStores, 4) : maxStores;
-  return scored.slice(0, limit).map((x) => x.store);
+  return pool.slice(0, limit).map((x) => x.store);
 }
