@@ -1174,7 +1174,10 @@ export async function queryGroundedChatClient(params: {
     const keyPool = usableKeys.length > 0 ? usableKeys : allStoredKeys;
     const keyByMask = new Map(keyPool.map((k) => [maskApiKey(k.key), k.key]));
     const proxyCfg = getArchiveProxyConfig();
-    const proxyReady = isArchiveProxyConfigured();
+    const hasPasscodeProxy = isArchiveProxyConfigured();
+    const hasWorkerUrl = /^https?:\/\/.+/i.test(proxyCfg.workerUrl);
+    const hasKeyOnlyProxy = hasWorkerUrl && keyPool.length > 0;
+    const proxyReady = hasPasscodeProxy || hasKeyOnlyProxy;
 
     const distilled = extractRetrievalQuery(question);
     const rankedStores = selectArchiveStoresForQuery(
@@ -1212,8 +1215,8 @@ export async function queryGroundedChatClient(params: {
       );
     }
 
-    // Determine synthesis routing: prefer user's own local key(s) if configured & preferred
-    if (proxyReady && (keyPool.length === 0 || !proxyCfg.preferOwnKeyForSynthesis)) {
+    // Determine synthesis routing: prefer user's own local key(s) whenever present & preferred
+    if (hasPasscodeProxy && (keyPool.length === 0 || !proxyCfg.preferOwnKeyForSynthesis)) {
       synthesisForcedKey = PROXY_KEY_SENTINEL;
     }
 
@@ -1376,12 +1379,16 @@ export async function queryGroundedChatClient(params: {
       proxyStoresNeeded.length > 0 && proxyReady
         ? (async () => {
             const storeById = new Map(proxyStoresNeeded.map((s) => [s.id, s]));
+            const reqHeaders: Record<string, string> = {
+              'Content-Type': 'application/json',
+              'X-Archive-Client': 'sourcenotebook-key-only',
+            };
+            if (proxyCfg.passcode) {
+              reqHeaders['X-Archive-Passcode'] = proxyCfg.passcode;
+            }
             const res = await fetch(`${proxyCfg.workerUrl}/archive-retrieve`, {
               method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Archive-Passcode': proxyCfg.passcode,
-              },
+              headers: reqHeaders,
               body: JSON.stringify({
                 requests: proxyStoresNeeded.map((st) => ({
                   storeId: st.id,

@@ -18,6 +18,7 @@ import {
   addApiKeys,
   ApiKeyRecord,
   clearArchiveProxyConfig,
+  DEFAULT_ARCHIVE_PROXY_URL,
   getArchiveProxyConfig,
   getStoredApiKeys,
   isArchiveProxyConfigured,
@@ -190,10 +191,13 @@ export function ApiKeyModal({ isOpen, onClose, onKeysChanged }: ApiKeyModalProps
 
   const handleDisconnectProxy = () => {
     clearArchiveProxyConfig();
-    setProxyUrl('');
+    setProxyUrl(DEFAULT_ARCHIVE_PROXY_URL);
     setProxyPasscode('');
     setProxyConnected(false);
-    setFeedback({ type: 'success', message: 'Shared Archive Proxy disconnected.' });
+    setFeedback({
+      type: 'success',
+      message: 'Passcode cleared. Built-in Cloud Archive retrieval remains active when using your Gemini key.',
+    });
     onKeysChanged?.();
   };
 
@@ -264,10 +268,10 @@ export function ApiKeyModal({ isOpen, onClose, onKeysChanged }: ApiKeyModalProps
                 <Cloud className="w-4 h-4 text-[#1A73E8] shrink-0" />
                 <div>
                   <h3 className="text-xs font-semibold text-slate-900">
-                    Shared archive.db Proxy (Cloudflare Worker + Passcode)
+                    Built-in archive.db Cloud Proxy (Active Automatically With 1 Key)
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Lets colleagues query all 9 archive.db stores using just a passcode — zero key exposure.
+                    Paste just 1 Gemini key below and full archive.db works immediately (no passcode needed!). Enter passcode only if sharing without a Gemini key.
                   </p>
                 </div>
               </div>

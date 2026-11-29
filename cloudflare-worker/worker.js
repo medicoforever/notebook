@@ -15,21 +15,32 @@ const RETRIEVER_MODELS = [
   'gemini-2.5-flash',
 ];
 
+function isOriginAllowed(origin, env) {
+  if (!origin) return false;
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+    return true;
+  }
+  const allowed = env.ALLOWED_ORIGIN || '';
+  if (!allowed) return true;
+  const allowedList = allowed.split(',').map((s) => s.trim()).filter(Boolean);
+  return allowedList.includes(origin);
+}
+
 function corsHeaders(request, env) {
   const origin = request.headers.get('Origin') || '';
   const allowed = env.ALLOWED_ORIGIN || '';
   let allowOrigin = '*';
-  if (allowed) {
-    const allowedList = allowed.split(',').map((s) => s.trim()).filter(Boolean);
-    allowOrigin = allowedList.includes(origin) ? origin : allowedList[0];
-  } else if (origin) {
+  if (origin && isOriginAllowed(origin, env)) {
     allowOrigin = origin;
+  } else if (allowed) {
+    const allowedList = allowed.split(',').map((s) => s.trim()).filter(Boolean);
+    allowOrigin = allowedList[0] || '*';
   }
 
   return {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Archive-Passcode',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Archive-Passcode, X-Archive-Client',
     'Access-Control-Max-Age': '86400',
   };
 }
@@ -86,6 +97,24 @@ function authorize(request, env, headers) {
   return null;
 }
 
+function authorizeArchiveRetrieve(request, env, headers) {
+  const expected = env.ACCESS_PASSCODE || '';
+  const provided = request.headers.get('X-Archive-Passcode') || '';
+  if (expected && provided && constantTimeEquals(provided, expected)) {
+    return null;
+  }
+  if (env.ALLOW_KEY_ONLY_ARCHIVE_RETRIEVE === 'true') {
+    const origin = request.headers.get('Origin') || '';
+    if (origin && isOriginAllowed(origin, env)) {
+      return null;
+    }
+    if (!origin && request.headers.get('X-Archive-Client') === 'sourcenotebook-key-only') {
+      return null;
+    }
+  }
+  return authorize(request, env, headers);
+}
+
 async function handleVerify(request, env, headers) {
   let bodyPasscode = '';
   try {
@@ -119,7 +148,7 @@ async function handleVerify(request, env, headers) {
 }
 
 async function handleArchiveRetrieve(request, env, headers) {
-  const authErr = authorize(request, env, headers);
+  const authErr = authorizeArchiveRetrieve(request, env, headers);
   if (authErr) return authErr;
 
   let body;
@@ -334,10 +363,13 @@ export default {
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
     if (request.method === 'GET' && path === '/') {
+      const keysMap = parseKeysMap(env);
       return jsonResponse(
         {
           service: 'SourceNotebook Shared Archive Proxy',
           endpoints: ['/verify', '/archive-retrieve', '/generate'],
+          storesLoaded: Object.keys(keysMap).length,
+          keyOnlyArchiveEnabled: env.ALLOW_KEY_ONLY_ARCHIVE_RETRIEVE === 'true',
         },
         200,
         headers

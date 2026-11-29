@@ -128,6 +128,9 @@ const STORAGE_KEYS = {
   ARCHIVE_PROXY: 'sourcenotebook_archive_proxy_v1',
 };
 
+export const DEFAULT_ARCHIVE_PROXY_URL =
+  'https://sourcenotebook-archive-proxy.medicoforever.workers.dev';
+
 export interface ArchiveProxyConfig {
   workerUrl: string;
   passcode: string;
@@ -135,7 +138,7 @@ export interface ArchiveProxyConfig {
 }
 
 export const DEFAULT_ARCHIVE_PROXY: ArchiveProxyConfig = {
-  workerUrl: '',
+  workerUrl: DEFAULT_ARCHIVE_PROXY_URL,
   passcode: '',
   preferOwnKeyForSynthesis: true,
 };
@@ -574,8 +577,10 @@ export function getArchiveProxyConfig(): ArchiveProxyConfig {
     const raw = window.localStorage.getItem(STORAGE_KEYS.ARCHIVE_PROXY);
     if (!raw) return { ...DEFAULT_ARCHIVE_PROXY };
     const parsed = JSON.parse(raw) as Partial<ArchiveProxyConfig>;
+    const savedUrl =
+      typeof parsed.workerUrl === 'string' ? parsed.workerUrl.trim().replace(/\/+$/, '') : '';
     return {
-      workerUrl: typeof parsed.workerUrl === 'string' ? parsed.workerUrl.trim().replace(/\/+$/, '') : '',
+      workerUrl: savedUrl || DEFAULT_ARCHIVE_PROXY_URL,
       passcode: typeof parsed.passcode === 'string' ? parsed.passcode : '',
       preferOwnKeyForSynthesis: parsed.preferOwnKeyForSynthesis !== false,
     };
@@ -586,8 +591,9 @@ export function getArchiveProxyConfig(): ArchiveProxyConfig {
 
 export function saveArchiveProxyConfig(config: ArchiveProxyConfig): void {
   try {
+    const cleanUrl = config.workerUrl.trim().replace(/\/+$/, '') || DEFAULT_ARCHIVE_PROXY_URL;
     const clean: ArchiveProxyConfig = {
-      workerUrl: config.workerUrl.trim().replace(/\/+$/, ''),
+      workerUrl: cleanUrl,
       passcode: config.passcode.trim(),
       preferOwnKeyForSynthesis: config.preferOwnKeyForSynthesis,
     };

@@ -3,7 +3,9 @@ main = "worker.js"
 compatibility_date = "2026-11-01"
 
 [vars]
-# Optional: restrict CORS strictly to your GitHub Pages origin, or leave empty to allow any origin
+# Restrict browser CORS strictly to your GitHub Pages origin (plus localhost dev)
 ALLOWED_ORIGIN = "https://medicoforever.github.io"
+# Allows users with their own Gemini API key to retrieve archive.db passages without a passcode
+ALLOW_KEY_ONLY_ARCHIVE_RETRIEVE = "true"
 # Set to "false" if friends must supply their own Gemini API key for final answer generation
 ALLOW_FULL_PROXY = "true"
