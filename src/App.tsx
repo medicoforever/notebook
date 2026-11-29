@@ -14,7 +14,11 @@ import type {
   Notebook,
   Source,
 } from './types/notebook';
-import { loadNotebookState, saveNotebookState } from './utils/storage';
+import {
+  loadNotebookState,
+  loadNotebookStateAsync,
+  saveNotebookState,
+} from './utils/storage';
 import { getStoredApiKeys } from './services/geminiKeyManager';
 import {
   generateNotebookSummaryClient,
@@ -40,13 +44,31 @@ export default function App() {
   const [isSending, setIsSending] = useState(false);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [loadingSourceGuideId, setLoadingSourceGuideId] = useState<string | null>(null);
+  const [hasHydratedIdb, setHasHydratedIdb] = useState(false);
 
   const activeNotebook =
     notebooks.find((n) => n.id === activeNotebookId) ?? notebooks[0];
 
   useEffect(() => {
+    let cancelled = false;
+    void loadNotebookStateAsync().then((idbState) => {
+      if (!cancelled && idbState) {
+        setNotebooks(idbState.notebooks);
+        setActiveNotebookId(idbState.activeNotebookId);
+      }
+      if (!cancelled) {
+        setHasHydratedIdb(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasHydratedIdb) return;
     saveNotebookState({ notebooks, activeNotebookId: activeNotebook.id });
-  }, [notebooks, activeNotebook.id]);
+  }, [notebooks, activeNotebook.id, hasHydratedIdb]);
 
   const updateActiveNotebook = useCallback(
     (updater: (notebook: Notebook) => Notebook) => {

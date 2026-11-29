@@ -2,25 +2,94 @@ import type { Notebook } from '../types/notebook';
 import { createSeedNotebooks } from '../data/seedNotebooks';
 
 const STORAGE_KEY = 'sourcenotebook_state_v1';
+const IDB_NAME = 'SourceNotebookDB';
+const IDB_STORE = 'state';
+const IDB_KEY = 'notebook_state_v1';
 
-interface PersistedState {
+export interface PersistedState {
   notebooks: Notebook[];
   activeNotebookId: string;
+}
+
+function openDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof window === 'undefined' || !window.indexedDB) {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = window.indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
+  });
+}
+
+export async function loadNotebookStateAsync(): Promise<PersistedState | null> {
+  try {
+    const db = await openDatabase();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const getReq = store.get(IDB_KEY);
+      getReq.onsuccess = () => {
+        const val = getReq.result as Partial<PersistedState> | undefined;
+        if (val && Array.isArray(val.notebooks) && val.notebooks.length > 0) {
+          const validActive = val.notebooks.some((n) => n.id === val.activeNotebookId)
+            ? (val.activeNotebookId as string)
+            : val.notebooks[0].id;
+          resolve({ notebooks: val.notebooks, activeNotebookId: validActive });
+        } else {
+          resolve(null);
+        }
+      };
+      getReq.onerror = () => reject(getReq.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function saveNotebookStateAsync(state: PersistedState): Promise<void> {
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      const putReq = store.put(state, IDB_KEY);
+      putReq.onsuccess = () => resolve();
+      putReq.onerror = () => reject(putReq.error);
+    });
+  } catch {
+    // Fallback to localStorage if IndexedDB fails
+  }
+
+  // Also try localStorage for small states; silently skip if >5MB quota
+  try {
+    const serialized = JSON.stringify(state);
+    if (serialized.length < 3_500_000) {
+      window.localStorage.setItem(STORAGE_KEY, serialized);
+    }
+  } catch {
+    // Ignore localStorage quota exceeded cleanly since IndexedDB holds large PDFs.
+  }
 }
 
 export function loadNotebookState(): PersistedState {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      const seed = createSeedNotebooks();
-      return { notebooks: seed, activeNotebookId: seed[0].id };
-    }
-    const parsed = JSON.parse(raw) as Partial<PersistedState>;
-    if (Array.isArray(parsed.notebooks) && parsed.notebooks.length > 0) {
-      const validActive = parsed.notebooks.some((n) => n.id === parsed.activeNotebookId)
-        ? (parsed.activeNotebookId as string)
-        : parsed.notebooks[0].id;
-      return { notebooks: parsed.notebooks, activeNotebookId: validActive };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedState>;
+      if (Array.isArray(parsed.notebooks) && parsed.notebooks.length > 0) {
+        const validActive = parsed.notebooks.some((n) => n.id === parsed.activeNotebookId)
+          ? (parsed.activeNotebookId as string)
+          : parsed.notebooks[0].id;
+        return { notebooks: parsed.notebooks, activeNotebookId: validActive };
+      }
     }
   } catch {
     // Fall back to deterministic seed notebooks if storage is corrupted or unavailable.
@@ -30,9 +99,5 @@ export function loadNotebookState(): PersistedState {
 }
 
 export function saveNotebookState(state: PersistedState): void {
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Ignore quota errors cleanly without crashing UI.
-  }
+  void saveNotebookStateAsync(state);
 }

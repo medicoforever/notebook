@@ -59,6 +59,89 @@ const STOP_WORDS = new Set([
   'not',
 ]);
 
+export function extractRetrievalQuery(rawQuery: string): string {
+  const braceMatches = [...rawQuery.matchAll(/\{([^}]{3,300})\}/g)]
+    .map((m) => m[1].trim())
+    .filter(Boolean);
+  if (braceMatches.length > 0) {
+    return braceMatches.join(' ');
+  }
+  return rawQuery.slice(0, 400);
+}
+
+export interface LexicalCandidate {
+  key: string;
+  sourceId: string;
+  sourceTitle: string;
+  sourceIndex: number;
+  passageIndex: number;
+  passage: SourcePassage;
+  lexicalScore: number;
+}
+
+/**
+ * Fast Stage-1 BM25/IDF pre-filter for massive multi-megabyte documents (e.g. 600+ page PDFs).
+ * Shortlists top candidate passages in <200ms so Stage-2 gemini-embedding-2 runs in 1-2s instead of 60s+.
+ */
+export function preFilterLexicalCandidates(params: {
+  query: string;
+  sources: Source[];
+  maxCandidates?: number;
+}): { candidates: LexicalCandidate[]; totalPassages: number; distilledQuery: string } {
+  const maxCandidates = params.maxCandidates ?? 120;
+  const distilledQuery = extractRetrievalQuery(params.query);
+  const selectedSources = params.sources.filter((s) => s.selected);
+
+  const flattened: Array<Omit<LexicalCandidate, 'lexicalScore'>> = [];
+  selectedSources.forEach((src, sourceIndex) => {
+    src.passages.forEach((passage, passageIndex) => {
+      flattened.push({
+        key: `${src.id}::${passage.id}`,
+        sourceId: src.id,
+        sourceTitle: src.title,
+        sourceIndex,
+        passageIndex,
+        passage,
+      });
+    });
+  });
+
+  if (flattened.length <= maxCandidates) {
+    return {
+      candidates: flattened.map((item) => ({ ...item, lexicalScore: 1 })),
+      totalPassages: flattened.length,
+      distilledQuery,
+    };
+  }
+
+  const queryTokens = tokenizeForSearch(distilledQuery);
+  const docFreq = new Map<string, number>();
+  for (const item of flattened) {
+    const uniqueToks = new Set(tokenizeForSearch(item.passage.text));
+    for (const tok of uniqueToks) {
+      docFreq.set(tok, (docFreq.get(tok) ?? 0) + 1);
+    }
+  }
+  const totalDocs = flattened.length;
+  const idfMap = new Map<string, number>();
+  for (const [tok, df] of docFreq.entries()) {
+    idfMap.set(tok, Math.log((totalDocs + 1) / (df + 0.5)) + 1);
+  }
+
+  const scored: LexicalCandidate[] = flattened
+    .map((item) => ({
+      ...item,
+      lexicalScore: computeLexicalScore(queryTokens, item.passage.text, idfMap),
+    }))
+    .sort((a, b) => b.lexicalScore - a.lexicalScore);
+
+  return {
+    candidates: scored.slice(0, maxCandidates),
+    totalPassages: flattened.length,
+    distilledQuery,
+  };
+}
+
 export function tokenizeForSearch(text: string): string[] {
   return text
     .toLowerCase()
@@ -175,7 +258,8 @@ export function selectGroundedPassages(params: {
   }
 
   // Build IDF across all selected passages for lexical precision (IDs, numbers, codes).
-  const queryTokens = tokenizeForSearch(params.query);
+  const distilledQuery = extractRetrievalQuery(params.query);
+  const queryTokens = tokenizeForSearch(distilledQuery);
   const docFreq = new Map<string, number>();
   for (const item of flattened) {
     const uniqueToks = new Set(tokenizeForSearch(item.passage.text));
@@ -242,9 +326,13 @@ export function selectGroundedPassages(params: {
   for (const entry of fused) {
     const addedMain = tryAdd(entry.item.sourceIndex, entry.item.passageIndex);
     if (!addedMain) break;
-    // Neighbor expansion preserves cross-paragraph continuity like real NotebookLM
+    // Neighbor expansion preserves cross-paragraph continuity (e.g. full radiology report sections)
     tryAdd(entry.item.sourceIndex, entry.item.passageIndex - 1);
     tryAdd(entry.item.sourceIndex, entry.item.passageIndex + 1);
+    if (entry.item.passage.text.length < 900) {
+      tryAdd(entry.item.sourceIndex, entry.item.passageIndex - 2);
+      tryAdd(entry.item.sourceIndex, entry.item.passageIndex + 2);
+    }
   }
 
   const filteredSources: Source[] = selectedSources

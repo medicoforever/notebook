@@ -13,6 +13,7 @@ import {
 import {
   getTotalSelectedChars,
   LONG_CONTEXT_CHAR_BUDGET,
+  preFilterLexicalCandidates,
   selectGroundedPassages,
   verifyAndAlignCitations,
 } from '../utils/hybridRag';
@@ -20,9 +21,11 @@ import {
   ApiKeyRecord,
   getStoredApiKeys,
   getSelectedModel,
+  getSelectedThinkingLevel,
   maskApiKey,
   pickRandomKey,
   RAG_EMBEDDING_MODEL,
+  ThinkingLevelOption,
   updateApiKeyStatus,
 } from './geminiKeyManager';
 
@@ -107,7 +110,10 @@ export async function executeWithKeyRotation<T>(
         updateApiKeyStatus(candidate.id, 'invalid', 'Invalid API key');
       } else if (status === 403 || message.includes('PERMISSION_DENIED')) {
         updateApiKeyStatus(candidate.id, 'invalid', 'Permission denied (403)');
-      } else {
+      } else if (status === 404) {
+        updateApiKeyStatus(candidate.id, 'error', `Model unavailable on this key: ${message}`);
+      } else if (status !== 400) {
+        // Don't poison key status on request-level 400 validation errors (e.g. unsupported thinkingLevel)
         updateApiKeyStatus(candidate.id, 'error', message);
       }
 
@@ -179,7 +185,7 @@ function extractResponseText(responseJson: any): string {
 }
 
 /**
- * Batch embed texts with client-side cache and key rotation using RAG_EMBEDDING_MODEL.
+ * Batch embed texts in parallel across active API keys with client-side cache and rotation.
  */
 export async function embedTextsWithCacheClient(
   texts: string[]
@@ -205,59 +211,122 @@ export async function embedTextsWithCacheClient(
     return results;
   }
 
-  const BATCH_SIZE = 40;
+  const BATCH_SIZE = 45;
+  const batches: Array<{ start: number; texts: string[] }> = [];
   for (let start = 0; start < missingTexts.length; start += BATCH_SIZE) {
-    const batchTexts = missingTexts.slice(start, start + BATCH_SIZE);
-
-    try {
-      const response = await executeWithKeyRotation(async (key) => {
-        const url = `${GEMINI_API_BASE}/models/${RAG_EMBEDDING_MODEL}:batchEmbedContents?key=${key}`;
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            requests: batchTexts.map((t) => ({
-              model: `models/${RAG_EMBEDDING_MODEL}`,
-              content: { parts: [{ text: t }] },
-            })),
-          }),
-        });
-
-        const json = await res.json();
-        if (!res.ok) {
-          const err = new Error(json.error?.message || 'Embedding error') as GeminiApiError;
-          err.status = res.status;
-          throw err;
-        }
-        return json;
-      });
-
-      const embeddings = response.embeddings ?? [];
-      for (let j = 0; j < batchTexts.length; j++) {
-        const values = embeddings[j]?.values;
-        if (Array.isArray(values) && values.length > 0) {
-          const origIdx = missingIndices[start + j];
-          const hash = missingHashes[start + j];
-          results[origIdx] = values;
-          if (embeddingCache.size >= MAX_EMBEDDING_CACHE) {
-            const oldestKey = embeddingCache.keys().next().value;
-            if (oldestKey) embeddingCache.delete(oldestKey);
-          }
-          embeddingCache.set(hash, values);
-        }
-      }
-    } catch {
-      // If embedding fails across keys, lexical RRF is used as fallback.
-    }
+    batches.push({ start, texts: missingTexts.slice(start, start + BATCH_SIZE) });
   }
 
+  const activePool = getStoredApiKeys().filter((k) => k.status !== 'invalid');
+
+  await Promise.all(
+    batches.map(async (batch, batchIdx) => {
+      try {
+        const preferredKey =
+          activePool.length > 0 ? activePool[batchIdx % activePool.length] : null;
+
+        const callEmbed = async (apiKey: string) => {
+          const url = `${GEMINI_API_BASE}/models/${RAG_EMBEDDING_MODEL}:batchEmbedContents?key=${apiKey}`;
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              requests: batch.texts.map((t) => ({
+                model: `models/${RAG_EMBEDDING_MODEL}`,
+                content: { parts: [{ text: t }] },
+              })),
+            }),
+          });
+          const json = await res.json();
+          if (!res.ok) {
+            const err = new Error(json.error?.message || 'Embedding error') as GeminiApiError;
+            err.status = res.status;
+            throw err;
+          }
+          return json;
+        };
+
+        let response: any;
+        if (preferredKey) {
+          try {
+            response = await callEmbed(preferredKey.key);
+            updateApiKeyStatus(preferredKey.id, 'active');
+          } catch {
+            response = await executeWithKeyRotation((key) => callEmbed(key));
+          }
+        } else {
+          response = await executeWithKeyRotation((key) => callEmbed(key));
+        }
+
+        const embeddings = response.embeddings ?? [];
+        for (let j = 0; j < batch.texts.length; j++) {
+          const values = embeddings[j]?.values;
+          if (Array.isArray(values) && values.length > 0) {
+            const origIdx = missingIndices[batch.start + j];
+            const hash = missingHashes[batch.start + j];
+            results[origIdx] = values;
+            if (embeddingCache.size >= MAX_EMBEDDING_CACHE) {
+              const oldestKey = embeddingCache.keys().next().value;
+              if (oldestKey) embeddingCache.delete(oldestKey);
+            }
+            embeddingCache.set(hash, values);
+          }
+        }
+      } catch {
+        // If embedding fails across keys, lexical RRF is used as fallback.
+      }
+    })
+  );
+
   return results;
+}
+
+function resolveEffectiveThinkingLevel(
+  customInstructions: CustomInstructionsConfig,
+  question: string
+): Exclude<ThinkingLevelOption, 'auto'> {
+  const configured = getSelectedThinkingLevel();
+  if (configured !== 'auto') {
+    return configured;
+  }
+  const combined = `${customInstructions.customText} ${question}`;
+  if (/\b(rapid|second|seconds|fast|quick)\b/i.test(combined)) {
+    return 'minimal';
+  }
+  return 'low';
+}
+
+function buildThinkingConfigForModel(
+  model: string,
+  level: Exclude<ThinkingLevelOption, 'auto'>
+): Record<string, unknown> | undefined {
+  if (model.startsWith('gemini-2.5')) {
+    const budgetMap: Record<Exclude<ThinkingLevelOption, 'auto'>, number> = {
+      minimal: 0,
+      low: 1024,
+      medium: 4096,
+      high: 8192,
+    };
+    return { thinkingBudget: budgetMap[level] };
+  }
+  return { thinkingLevel: level.toUpperCase() };
+}
+
+function isStyleDraftingMode(
+  customInstructions: CustomInstructionsConfig,
+  question: string
+): boolean {
+  const custom = customInstructions.customText.trim();
+  if (!custom) return false;
+  return /\b(style|sample|template|rephrase|draft|format|refine|heading|report|feedback|rapid|confine|verbose)\b/i.test(
+    `${custom} ${question}`
+  );
 }
 
 /**
  * Primary Grounded Chat reasoning:
  * - Uses selected model (gemini-4-hydrogen, gemini-4-neon, gemini-3.8-flash, etc.)
- * - Uses RAG embedding model strictly for retrieval
+ * - Uses 2-Stage Hybrid RAG (BM25 pre-filter + gemini-embedding-2 + RRF)
  * - Randomly rotates and falls back through API keys
  */
 export async function queryGroundedChatClient(params: {
@@ -280,27 +349,32 @@ export async function queryGroundedChatClient(params: {
   }
 
   const modelToUse = overrideModel || getSelectedModel();
+  const draftingMode = isStyleDraftingMode(customInstructions, question);
+  const thinkingLevel = resolveEffectiveThinkingLevel(customInstructions, question);
+  const ragCharBudget = draftingMode ? 24_000 : LONG_CONTEXT_CHAR_BUDGET;
 
-  // Adaptive Hybrid RAG:
-  // Lossless full context under 60k chars; Hybrid RAG (embeddings + lexical RRF) over 60k chars
+  // 2-Stage Adaptive Hybrid RAG:
+  // Under LONG_CONTEXT_CHAR_BUDGET: lossless full context
+  // Over LONG_CONTEXT_CHAR_BUDGET: Stage-1 BM25 pre-filter -> Stage-2 parallel gemini-embedding-2 -> RRF + expansion
   let queryEmbedding: number[] | null = null;
   const passageEmbeddings = new Map<string, number[]>();
 
   if (getTotalSelectedChars(selectedSources) > LONG_CONTEXT_CHAR_BUDGET) {
     try {
-      const passageKeys: string[] = [];
-      const passageTexts: string[] = [];
-      for (const src of selectedSources) {
-        for (const p of src.passages) {
-          passageKeys.push(`${src.id}::${p.id}`);
-          passageTexts.push(`${src.title}\n${p.text}`);
-        }
-      }
-      const allVectors = await embedTextsWithCacheClient([question, ...passageTexts]);
+      const { candidates, distilledQuery } = preFilterLexicalCandidates({
+        query: question,
+        sources: selectedSources,
+        maxCandidates: 120,
+      });
+      const textsToEmbed = [
+        distilledQuery,
+        ...candidates.map((c) => `${c.sourceTitle}\n${c.passage.text}`),
+      ];
+      const allVectors = await embedTextsWithCacheClient(textsToEmbed);
       queryEmbedding = allVectors[0];
-      for (let i = 0; i < passageKeys.length; i++) {
+      for (let i = 0; i < candidates.length; i++) {
         const vec = allVectors[i + 1];
-        if (vec) passageEmbeddings.set(passageKeys[i], vec);
+        if (vec) passageEmbeddings.set(candidates[i].key, vec);
       }
     } catch {
       // Graceful fallback to lexical RRF
@@ -312,15 +386,10 @@ export async function queryGroundedChatClient(params: {
     sources: selectedSources,
     queryEmbedding,
     passageEmbeddings,
-    charBudget: LONG_CONTEXT_CHAR_BUDGET,
+    charBudget: ragCharBudget,
   });
 
-  const systemInstructionText = buildGroundedSystemInstruction(
-    customInstructions,
-    selection.filteredSources
-  );
   const sourceContextBlock = buildSourceContextBlock(selection.filteredSources);
-
   const historyText =
     history.length > 0
       ? history
@@ -328,6 +397,104 @@ export async function queryGroundedChatClient(params: {
           .map((turn) => `${turn.role === 'user' ? 'USER' : 'ASSISTANT'}: ${turn.content}`)
           .join('\n\n')
       : 'None (start of conversation).';
+
+  const generateWithThinkingFallback = async (
+    basePayload: Record<string, unknown>,
+    baseGenConfig: Record<string, unknown>
+  ) => {
+    const thinkingCfg = buildThinkingConfigForModel(modelToUse, thinkingLevel);
+    const payload = {
+      ...basePayload,
+      generationConfig: {
+        ...baseGenConfig,
+        ...(thinkingCfg ? { thinkingConfig: thinkingCfg } : {}),
+      },
+    };
+
+    try {
+      return await executeWithKeyRotation((key) =>
+        callGeminiGenerate(key, modelToUse, payload)
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (thinkingLevel === 'minimal' && /minimal is not supported/i.test(msg)) {
+        const fallbackThinking = buildThinkingConfigForModel(modelToUse, 'low');
+        const retryPayload = {
+          ...basePayload,
+          generationConfig: {
+            ...baseGenConfig,
+            ...(fallbackThinking ? { thinkingConfig: fallbackThinking } : {}),
+          },
+        };
+        return await executeWithKeyRotation((key) =>
+          callGeminiGenerate(key, modelToUse, retryPayload)
+        );
+      }
+      throw err;
+    }
+  };
+
+  if (draftingMode) {
+    const lengthInstruction =
+      customInstructions.responseLength === 'longer'
+        ? 'Provide a thorough, complete report and comprehensive feedback as requested.'
+        : customInstructions.responseLength === 'shorter'
+          ? 'Keep the response concise and tight.'
+          : 'Use an appropriate balanced length.';
+
+    const systemInstructionText = [
+      'You are an expert assistant following the user’s custom instructions and uploaded reference documents.',
+      '',
+      'MANDATORY USER CUSTOM INSTRUCTIONS (HIGHEST PRIORITY):',
+      customInstructions.customText.trim(),
+      '',
+      'REFERENCE DOCUMENT & STYLE RULES:',
+      '1. Use the SELECTED SOURCES below as your template database for report structure, section labels, medical terminology, lexicon, and phrasing.',
+      '2. Do NOT add artificial markdown headings (#, ##), extra bullet wrappers, or [1]/[2] citation brackets inside a drafted report unless present in the uploaded sample reports or explicitly requested.',
+      '3. If the user explicitly asks for an additional section (e.g., "Attending Feedback & Teaching Points"), include it cleanly after the main output.',
+      `4. ${lengthInstruction}`,
+    ].join('\n');
+
+    const userPrompt = [
+      'RETRIEVED REFERENCE SAMPLES FROM SELECTED SOURCES:',
+      sourceContextBlock,
+      '',
+      'RECENT CONVERSATION HISTORY:',
+      historyText,
+      '',
+      'USER REQUEST:',
+      question,
+    ].join('\n');
+
+    const responseJson = await generateWithThinkingFallback(
+      {
+        systemInstruction: { parts: [{ text: systemInstructionText }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      },
+      {}
+    );
+
+    const answerText = extractResponseText(responseJson);
+    if (!answerText) {
+      throw new Error('Gemini returned an empty answer. Please try asking again.');
+    }
+
+    return {
+      answer: answerText,
+      insufficientContext: false,
+      citations: [],
+      usedSourceCount: selectedSources.length,
+      retrievalMode: selection.mode,
+      passagesUsed: selection.passagesUsed,
+      totalPassages: selection.totalPassages,
+      modelUsed: modelToUse,
+    };
+  }
+
+  const systemInstructionText = buildGroundedSystemInstruction(
+    customInstructions,
+    selection.filteredSources
+  );
 
   const userPrompt = [
     'SELECTED SOURCES:',
@@ -342,17 +509,12 @@ export async function queryGroundedChatClient(params: {
     'Return a JSON object with "answer", "insufficientContext", and "citations". Cite every factual statement inline with [1], [2], etc., matching exact sourceId, passageId, and verbatim exactQuote from the SELECTED SOURCES above.',
   ].join('\n');
 
-  const requestPayload = {
-    systemInstruction: {
-      parts: [{ text: systemInstructionText }],
+  const responseJson = await generateWithThinkingFallback(
+    {
+      systemInstruction: { parts: [{ text: systemInstructionText }] },
+      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
     },
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: userPrompt }],
-      },
-    ],
-    generationConfig: {
+    {
       responseMimeType: 'application/json',
       responseSchema: {
         type: 'OBJECT',
@@ -402,12 +564,8 @@ export async function queryGroundedChatClient(params: {
         },
         required: ['answer', 'insufficientContext', 'citations'],
       },
-    },
-  };
-
-  const responseJson = await executeWithKeyRotation(async (key) => {
-    return await callGeminiGenerate(key, modelToUse, requestPayload);
-  });
+    }
+  );
 
   const rawCandidateText = extractResponseText(responseJson);
 

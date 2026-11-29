@@ -16,6 +16,8 @@ export interface ModelOption {
   recommended?: boolean;
 }
 
+export type ThinkingLevelOption = 'auto' | 'minimal' | 'low' | 'medium' | 'high';
+
 export const AVAILABLE_MODELS: ModelOption[] = [
   {
     id: 'gemini-4-hydrogen',
@@ -43,41 +45,63 @@ export const AVAILABLE_MODELS: ModelOption[] = [
     badge: 'Stable',
   },
   {
+    id: 'gemini-3-flash-preview',
+    name: 'Gemini 3 Flash Preview',
+    description: 'Rapid (<4s) preview release with strong style adherence',
+    badge: 'Rapid',
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    name: 'Gemini 3.5 Flash Lite',
+    description: 'Lightweight, low-cost, high throughput',
+    badge: 'Lite',
+  },
+  {
     id: 'gemini-robotics-er-2-preview',
     name: 'Gemini Robotics ER 2 Preview',
     description: 'Embodied reasoning & specialized spatial/structural queries',
     badge: 'Specialized',
   },
   {
-    id: 'gemini-3-flash-preview',
-    name: 'Gemini 3 Flash Preview',
-    description: 'Early-access high throughput research preview',
-    badge: 'Preview',
+    id: 'gemini-3.7-flash',
+    name: 'Gemini 3.7 Flash',
+    description: 'Recent high-speed Flash release',
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    name: 'Gemini 3.5 Flash Lite',
-    description: 'Extremely lightweight, lowest latency, high throughput',
-    badge: 'Lite',
+    id: 'gemini-3.5-flash',
+    name: 'Gemini 3.5 Flash',
+    description: 'Balanced Flash model',
+  },
+  {
+    id: 'gemini-3.1-pro-preview',
+    name: 'Gemini 3.1 Pro Preview',
+    description: 'Deep analytical Pro reasoning preview',
+  },
+  {
+    id: 'gemini-4-carbon',
+    name: 'Gemini 4 Carbon',
+    description: 'Gemini 4 generation model',
+  },
+  {
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    description: 'Gemini 4 generation model',
   },
   {
     id: 'gemini-2.5-flash',
     name: 'Gemini 2.5 Flash',
-    description: 'Proven production workhorse model',
-  },
-  {
-    id: 'gemini-2.5-pro',
-    name: 'Gemini 2.5 Pro',
-    description: 'Deep analytical research and long synthesis',
+    description: 'Legacy production model (older projects only)',
   },
 ];
 
 export const RAG_EMBEDDING_MODEL = 'gemini-embedding-2';
 export const DEFAULT_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_THINKING_LEVEL: ThinkingLevelOption = 'low';
 
 const STORAGE_KEYS = {
   API_KEYS: 'sourcenotebook_api_keys_v1',
   SELECTED_MODEL: 'sourcenotebook_selected_model_v1',
+  THINKING_LEVEL: 'sourcenotebook_thinking_level_v1',
 };
 
 export function getStoredApiKeys(): ApiKeyRecord[] {
@@ -231,6 +255,32 @@ export function saveSelectedModel(modelId: string): void {
     window.localStorage.setItem(STORAGE_KEYS.SELECTED_MODEL, modelId);
   } catch (err) {
     console.error('Failed to save selected model:', err);
+  }
+}
+
+export function getSelectedThinkingLevel(): ThinkingLevelOption {
+  try {
+    const saved = window.localStorage.getItem(STORAGE_KEYS.THINKING_LEVEL);
+    if (
+      saved === 'auto' ||
+      saved === 'minimal' ||
+      saved === 'low' ||
+      saved === 'medium' ||
+      saved === 'high'
+    ) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage parse errors
+  }
+  return DEFAULT_THINKING_LEVEL;
+}
+
+export function saveSelectedThinkingLevel(level: ThinkingLevelOption): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.THINKING_LEVEL, level);
+  } catch (err) {
+    console.error('Failed to save thinking level:', err);
   }
 }
 

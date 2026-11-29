@@ -2,9 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AVAILABLE_MODELS,
   getSelectedModel,
+  getSelectedThinkingLevel,
   ModelOption,
   RAG_EMBEDDING_MODEL,
   saveSelectedModel,
+  saveSelectedThinkingLevel,
+  ThinkingLevelOption,
 } from '../services/geminiKeyManager';
 import { Bot, Check, ChevronDown, Cpu, Sparkles } from 'lucide-react';
 
@@ -13,8 +16,19 @@ interface ModelSelectorProps {
   className?: string;
 }
 
+const THINKING_LEVELS: Array<{ id: ThinkingLevelOption; label: string }> = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'minimal', label: 'Minimal' },
+  { id: 'low', label: 'Low' },
+  { id: 'medium', label: 'Med' },
+  { id: 'high', label: 'High' },
+];
+
 export function ModelSelector({ onModelChanged, className = '' }: ModelSelectorProps) {
   const [currentModel, setCurrentModel] = useState<string>(getSelectedModel());
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevelOption>(
+    getSelectedThinkingLevel()
+  );
   const [isOpen, setIsOpen] = useState(false);
   const [customInput, setCustomInput] = useState('');
   const [isCustomMode, setIsCustomMode] = useState(false);
@@ -82,6 +96,39 @@ export function ModelSelector({ onModelChanged, className = '' }: ModelSelectorP
             <span className="text-[10px] text-slate-400 font-mono">
               RAG: {RAG_EMBEDDING_MODEL}
             </span>
+          </div>
+
+          {/* Thinking Level Bar */}
+          <div className="px-3 py-2 border-b border-slate-100 bg-slate-50/70">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-medium text-slate-600">Thinking level</span>
+              <span className="text-[10px] text-slate-400">
+                {thinkingLevel === 'minimal' || thinkingLevel === 'low'
+                  ? 'Fast (~2–4s)'
+                  : thinkingLevel === 'auto'
+                    ? 'Adaptive'
+                    : 'Deeper reasoning'}
+              </span>
+            </div>
+            <div className="grid grid-cols-5 gap-1 p-0.5 bg-slate-200/70 rounded-lg">
+              {THINKING_LEVELS.map((lvl) => (
+                <button
+                  key={lvl.id}
+                  type="button"
+                  onClick={() => {
+                    setThinkingLevel(lvl.id);
+                    saveSelectedThinkingLevel(lvl.id);
+                  }}
+                  className={`py-1 text-[10.5px] font-medium rounded-md transition-colors ${
+                    thinkingLevel === lvl.id
+                      ? 'bg-white text-[#1A73E8] shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {lvl.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Model options list */}
