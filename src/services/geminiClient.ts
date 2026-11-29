@@ -329,10 +329,17 @@ export async function embedTextsWithCacheClient(
   return results;
 }
 
+const HYBRID_RAG_FALLBACK_MODELS = [
+  'gemini-robotics-er-2-preview',
+  'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+];
+
 const FILE_SEARCH_FALLBACK_MODELS = [
   'gemini-3-flash-preview',
-  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
 ];
 
 /**
@@ -431,12 +438,23 @@ async function ensureFileSearchStoreForSources(
 }
 
 function resolveEffectiveThinkingLevel(
+  model: string,
   customInstructions: CustomInstructionsConfig,
   question: string
 ): Exclude<ThinkingLevelOption, 'auto'> {
   const configured = getSelectedThinkingLevel();
   if (configured !== 'auto') {
     return configured;
+  }
+  if (
+    model === 'gemini-robotics-er-2-preview' ||
+    model === 'gemini-3-flash-preview' ||
+    model === 'gemini-3.5-flash-lite'
+  ) {
+    return 'minimal';
+  }
+  if (model === 'gemini-4-hydrogen' || model === 'gemini-3.8-flash') {
+    return 'low';
   }
   const combined = `${customInstructions.customText} ${question}`;
   if (/\b(rapid|second|seconds|fast|quick)\b/i.test(combined)) {
@@ -499,7 +517,6 @@ export async function queryGroundedChatClient(params: {
 
   const primaryModel = overrideModel || getSelectedModel();
   const draftingMode = isStyleDraftingMode(customInstructions, question);
-  const thinkingLevel = resolveEffectiveThinkingLevel(customInstructions, question);
   const ragCharBudget = draftingMode ? 24_000 : LONG_CONTEXT_CHAR_BUDGET;
   const retrievalEngine = getRetrievalEngine();
 
@@ -509,7 +526,12 @@ export async function queryGroundedChatClient(params: {
     baseGenConfig: Record<string, unknown>,
     forcedKey?: string
   ) => {
-    const thinkingCfg = buildThinkingConfigForModel(targetModel, thinkingLevel);
+    const modelThinkingLevel = resolveEffectiveThinkingLevel(
+      targetModel,
+      customInstructions,
+      question
+    );
+    const thinkingCfg = buildThinkingConfigForModel(targetModel, modelThinkingLevel);
     const payload = {
       ...basePayload,
       generationConfig: {
@@ -527,7 +549,7 @@ export async function queryGroundedChatClient(params: {
       return await run(payload);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (thinkingLevel === 'minimal' && /minimal is not supported/i.test(msg)) {
+      if (modelThinkingLevel === 'minimal' && /minimal is not supported/i.test(msg)) {
         const fallbackThinking = buildThinkingConfigForModel(targetModel, 'low');
         const retryPayload = {
           ...basePayload,
@@ -545,14 +567,13 @@ export async function queryGroundedChatClient(params: {
   const generateWithResilience = async (
     basePayload: Record<string, unknown>,
     baseGenConfig: Record<string, unknown>,
-    forcedKey?: string
+    forcedKey?: string,
+    useFileSearchPool = false
   ): Promise<{ json: any; modelUsed: string }> => {
     const autoFallback = getAutoModelFallback();
+    const pool = useFileSearchPool ? FILE_SEARCH_FALLBACK_MODELS : HYBRID_RAG_FALLBACK_MODELS;
     const candidates = autoFallback
-      ? [
-          primaryModel,
-          ...FILE_SEARCH_FALLBACK_MODELS.filter((m) => m !== primaryModel),
-        ]
+      ? [primaryModel, ...pool.filter((m) => m !== primaryModel)]
       : [primaryModel];
 
     let lastErr: unknown;
@@ -620,7 +641,8 @@ export async function queryGroundedChatClient(params: {
           tools: [{ fileSearch: { fileSearchStoreNames: storeInfo.storeNames, topK: 12 } }],
         },
         {},
-        storeInfo.ownerKey
+        storeInfo.ownerKey,
+        true
       );
 
       const fsText = extractResponseText(fsJson);
