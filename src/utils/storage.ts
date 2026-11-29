@@ -3,7 +3,9 @@ import { createSeedNotebooks } from '../data/seedNotebooks';
 
 const STORAGE_KEY = 'sourcenotebook_state_v1';
 const IDB_NAME = 'SourceNotebookDB';
+const IDB_VERSION = 2;
 const IDB_STORE = 'state';
+const IDB_EMBEDDINGS_STORE = 'embeddings';
 const IDB_KEY = 'notebook_state_v1';
 
 export interface PersistedState {
@@ -17,16 +19,71 @@ function openDatabase(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB unavailable'));
       return;
     }
-    const req = window.indexedDB.open(IDB_NAME, 1);
+    const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(IDB_STORE)) {
         db.createObjectStore(IDB_STORE);
       }
+      if (!db.objectStoreNames.contains(IDB_EMBEDDINGS_STORE)) {
+        db.createObjectStore(IDB_EMBEDDINGS_STORE);
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
   });
+}
+
+export async function loadEmbeddingsBatchFromIDB(
+  hashes: string[]
+): Promise<Map<string, number[]>> {
+  const result = new Map<string, number[]>();
+  if (hashes.length === 0) return result;
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(IDB_EMBEDDINGS_STORE, 'readonly');
+      const store = tx.objectStore(IDB_EMBEDDINGS_STORE);
+      let pending = hashes.length;
+      for (const h of hashes) {
+        const req = store.get(h);
+        req.onsuccess = () => {
+          if (Array.isArray(req.result) && req.result.length > 0) {
+            result.set(h, req.result as number[]);
+          }
+          if (--pending === 0) resolve();
+        };
+        req.onerror = () => {
+          if (--pending === 0) resolve();
+        };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB read errors
+  }
+  return result;
+}
+
+export async function saveEmbeddingsBatchToIDB(
+  entries: Array<{ hash: string; vector: number[] }>
+): Promise<void> {
+  if (entries.length === 0) return;
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(IDB_EMBEDDINGS_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_EMBEDDINGS_STORE);
+      for (const { hash, vector } of entries) {
+        store.put(vector, hash);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB write errors
+  }
 }
 
 export async function loadNotebookStateAsync(): Promise<PersistedState | null> {

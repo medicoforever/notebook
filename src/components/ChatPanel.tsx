@@ -160,11 +160,14 @@ function AssistantMessageCard({
 
         {typeof message.usedSourceCount === 'number' && (
           <span className="text-slate-400 tabular-nums">
-            {message.retrievalMode === 'hybrid-rag' &&
-            typeof message.passagesUsed === 'number' &&
-            typeof message.totalPassages === 'number'
-              ? `Retrieved ${message.passagesUsed} of ${message.totalPassages} passages · ${message.usedSourceCount} ${message.usedSourceCount === 1 ? 'source' : 'sources'}`
-              : `Grounded in ${message.usedSourceCount} ${message.usedSourceCount === 1 ? 'source' : 'sources'}`}
+            {message.retrievalMode === 'file-search'
+              ? `Gemini File Search · ${message.usedSourceCount} ${message.usedSourceCount === 1 ? 'source' : 'sources'}`
+              : message.retrievalMode === 'hybrid-rag' &&
+                  typeof message.passagesUsed === 'number' &&
+                  typeof message.totalPassages === 'number'
+                ? `Retrieved ${message.passagesUsed} of ${message.totalPassages} passages · ${message.usedSourceCount} ${message.usedSourceCount === 1 ? 'source' : 'sources'}`
+                : `Grounded in ${message.usedSourceCount} ${message.usedSourceCount === 1 ? 'source' : 'sources'}`}
+            {message.modelUsed ? ` · ${message.modelUsed}` : ''}
           </span>
         )}
       </div>

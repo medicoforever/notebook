@@ -10,6 +10,13 @@ import {
   validateCustomInstructions,
 } from '../utils/promptBuilder';
 import { ModelSelector } from './ModelSelector';
+import {
+  getAutoModelFallback,
+  getRetrievalEngine,
+  RetrievalEngineOption,
+  saveAutoModelFallback,
+  saveRetrievalEngine,
+} from '../services/geminiKeyManager';
 
 interface ConfigureChatModalProps {
   isOpen: boolean;
@@ -72,6 +79,10 @@ export function ConfigureChatModal({
   const [responseLength, setResponseLength] = useState<ResponseLength>(
     config.responseLength
   );
+  const [retrievalEngine, setRetrievalEngine] = useState<RetrievalEngineOption>(
+    getRetrievalEngine()
+  );
+  const [autoFallback, setAutoFallback] = useState<boolean>(getAutoModelFallback());
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -79,6 +90,8 @@ export function ConfigureChatModal({
     setGoalPreset(config.goalPreset);
     setCustomText(config.customText);
     setResponseLength(config.responseLength);
+    setRetrievalEngine(getRetrievalEngine());
+    setAutoFallback(getAutoModelFallback());
     setError(null);
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -254,19 +267,76 @@ export function ConfigureChatModal({
             )}
           </fieldset>
 
-          {/* Section: Gemini Model Selection */}
-          <div className="space-y-2 p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl">
-            <div className="flex items-center justify-between">
+          {/* Section: Gemini Model & RAG Engine */}
+          <div className="space-y-3 p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl">
+            <div className="flex items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5 text-[#1A73E8]" />
                   Gemini Reasoning Model
                 </p>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Select the model used for answering and synthesis (RAG retrieval uses dedicated embedding model).
+                  Select the reasoning model & thinking level (RAG uses gemini-embedding-2).
                 </p>
               </div>
               <ModelSelector />
+            </div>
+
+            <div className="pt-2 border-t border-slate-200/70 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-medium text-slate-800">RAG Retrieval Engine</p>
+                  <p className="text-[11px] text-slate-500">
+                    Multi-Key Hybrid RAG works across all rotated keys; File Search uses Google’s managed store (tied to 1 key).
+                  </p>
+                </div>
+                <div className="inline-flex p-0.5 bg-slate-200/70 rounded-lg text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRetrievalEngine('hybrid-rag');
+                      saveRetrievalEngine('hybrid-rag');
+                    }}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                      retrievalEngine === 'hybrid-rag'
+                        ? 'bg-white text-[#1A73E8] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Multi-Key Hybrid RAG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRetrievalEngine('file-search');
+                      saveRetrievalEngine('file-search');
+                    }}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                      retrievalEngine === 'file-search'
+                        ? 'bg-white text-[#1A73E8] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Gemini File Search API
+                  </button>
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none pt-1">
+                <input
+                  type="checkbox"
+                  checked={autoFallback}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setAutoFallback(next);
+                    saveAutoModelFallback(next);
+                  }}
+                  className="rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8]"
+                />
+                <span>
+                  Auto-fallback to healthy Flash models if selected model returns 503/429
+                </span>
+              </label>
             </div>
           </div>
 

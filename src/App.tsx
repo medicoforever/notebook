@@ -300,6 +300,7 @@ export default function App() {
         retrievalMode: data.retrievalMode,
         passagesUsed: data.passagesUsed,
         totalPassages: data.totalPassages,
+        modelUsed: data.modelUsed,
         createdAt: new Date().toISOString(),
       };
 

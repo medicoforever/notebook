@@ -19,6 +19,8 @@ import {
 } from '../utils/hybridRag';
 import {
   ApiKeyRecord,
+  getAutoModelFallback,
+  getRetrievalEngine,
   getStoredApiKeys,
   getSelectedModel,
   getSelectedThinkingLevel,
@@ -28,6 +30,10 @@ import {
   ThinkingLevelOption,
   updateApiKeyStatus,
 } from './geminiKeyManager';
+import {
+  loadEmbeddingsBatchFromIDB,
+  saveEmbeddingsBatchToIDB,
+} from '../utils/storage';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -66,10 +72,11 @@ export interface GeminiApiError extends Error {
 
 /**
  * Execute any Gemini API REST request with multi-key random rotation & automatic retry fallback.
+ * Caps 503 UNAVAILABLE retries at max503Attempts so globally overloaded models fail over quickly.
  */
 export async function executeWithKeyRotation<T>(
   requestFn: (key: string, keyRecord: ApiKeyRecord) => Promise<T>,
-  options?: { operationName?: string }
+  options?: { operationName?: string; max503Attempts?: number }
 ): Promise<T> {
   const allKeys = getStoredApiKeys();
   if (allKeys.length === 0) {
@@ -82,6 +89,8 @@ export async function executeWithKeyRotation<T>(
 
   const attemptedIds = new Set<string>();
   const failureLog: Array<{ keyMask: string; status: number; message: string }> = [];
+  let unavailableCount = 0;
+  const max503 = options?.max503Attempts ?? 2;
 
   while (attemptedIds.size < allKeys.length) {
     const candidate = pickRandomKey(attemptedIds);
@@ -113,7 +122,6 @@ export async function executeWithKeyRotation<T>(
       } else if (status === 404) {
         updateApiKeyStatus(candidate.id, 'error', `Model unavailable on this key: ${message}`);
       } else if (status !== 400) {
-        // Don't poison key status on request-level 400 validation errors (e.g. unsupported thinkingLevel)
         updateApiKeyStatus(candidate.id, 'error', message);
       }
 
@@ -121,6 +129,17 @@ export async function executeWithKeyRotation<T>(
       console.warn(
         `[Gemini Rotation] Key ${keyMask} failed (${status}: ${message}). Rotating to another key...`
       );
+
+      // Don't retry key rotation on request-schema 400 errors (not key-related)
+      if (status === 400 && !message.includes('API_KEY_INVALID') && !message.includes('API key not valid')) {
+        break;
+      }
+      if (status === 503 || message.includes('UNAVAILABLE')) {
+        unavailableCount++;
+        if (unavailableCount >= max503) {
+          break;
+        }
+      }
     }
   }
 
@@ -185,100 +204,227 @@ function extractResponseText(responseJson: any): string {
 }
 
 /**
- * Batch embed texts in parallel across active API keys with client-side cache and rotation.
+ * Batch embed texts in parallel across active API keys with persistent IndexedDB + memory cache.
  */
 export async function embedTextsWithCacheClient(
   texts: string[]
 ): Promise<Array<number[] | null>> {
   const results: Array<number[] | null> = new Array(texts.length).fill(null);
-  const missingIndices: number[] = [];
-  const missingHashes: string[] = [];
-  const missingTexts: string[] = [];
+  const hashes = texts.map((t) => simpleHash(t));
+  const unresolvedIndices: number[] = [];
 
-  texts.forEach((text, idx) => {
-    const hash = simpleHash(text);
+  hashes.forEach((hash, idx) => {
     const cached = embeddingCache.get(hash);
     if (cached) {
       results[idx] = cached;
     } else {
-      missingIndices.push(idx);
-      missingHashes.push(hash);
-      missingTexts.push(text);
+      unresolvedIndices.push(idx);
     }
   });
 
-  if (missingTexts.length === 0) {
-    return results;
-  }
+  if (unresolvedIndices.length > 0) {
+    const idbMap = await loadEmbeddingsBatchFromIDB(
+      unresolvedIndices.map((idx) => hashes[idx])
+    );
+    const stillMissingIndices: number[] = [];
+    for (const idx of unresolvedIndices) {
+      const h = hashes[idx];
+      const vec = idbMap.get(h);
+      if (vec) {
+        results[idx] = vec;
+        if (embeddingCache.size < MAX_EMBEDDING_CACHE) {
+          embeddingCache.set(h, vec);
+        }
+      } else {
+        stillMissingIndices.push(idx);
+      }
+    }
 
-  const BATCH_SIZE = 45;
-  const batches: Array<{ start: number; texts: string[] }> = [];
-  for (let start = 0; start < missingTexts.length; start += BATCH_SIZE) {
-    batches.push({ start, texts: missingTexts.slice(start, start + BATCH_SIZE) });
-  }
+    if (stillMissingIndices.length === 0) {
+      return results;
+    }
 
-  const activePool = getStoredApiKeys().filter((k) => k.status !== 'invalid');
+    const BATCH_SIZE = 45;
+    const batches: Array<{ indices: number[]; texts: string[]; hashes: string[] }> = [];
+    for (let start = 0; start < stillMissingIndices.length; start += BATCH_SIZE) {
+      const sliceIndices = stillMissingIndices.slice(start, start + BATCH_SIZE);
+      batches.push({
+        indices: sliceIndices,
+        texts: sliceIndices.map((i) => texts[i]),
+        hashes: sliceIndices.map((i) => hashes[i]),
+      });
+    }
 
-  await Promise.all(
-    batches.map(async (batch, batchIdx) => {
-      try {
-        const preferredKey =
-          activePool.length > 0 ? activePool[batchIdx % activePool.length] : null;
+    const activePool = getStoredApiKeys().filter((k) => k.status !== 'invalid');
+    const newIdbEntries: Array<{ hash: string; vector: number[] }> = [];
 
-        const callEmbed = async (apiKey: string) => {
-          const url = `${GEMINI_API_BASE}/models/${RAG_EMBEDDING_MODEL}:batchEmbedContents?key=${apiKey}`;
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              requests: batch.texts.map((t) => ({
-                model: `models/${RAG_EMBEDDING_MODEL}`,
-                content: { parts: [{ text: t }] },
-              })),
-            }),
-          });
-          const json = await res.json();
-          if (!res.ok) {
-            const err = new Error(json.error?.message || 'Embedding error') as GeminiApiError;
-            err.status = res.status;
-            throw err;
-          }
-          return json;
-        };
+    await Promise.all(
+      batches.map(async (batch, batchIdx) => {
+        try {
+          const preferredKey =
+            activePool.length > 0 ? activePool[batchIdx % activePool.length] : null;
 
-        let response: any;
-        if (preferredKey) {
-          try {
-            response = await callEmbed(preferredKey.key);
-            updateApiKeyStatus(preferredKey.id, 'active');
-          } catch {
+          const callEmbed = async (apiKey: string) => {
+            const url = `${GEMINI_API_BASE}/models/${RAG_EMBEDDING_MODEL}:batchEmbedContents?key=${apiKey}`;
+            const res = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                requests: batch.texts.map((t) => ({
+                  model: `models/${RAG_EMBEDDING_MODEL}`,
+                  content: { parts: [{ text: t }] },
+                })),
+              }),
+            });
+            const json = await res.json();
+            if (!res.ok) {
+              const err = new Error(json.error?.message || 'Embedding error') as GeminiApiError;
+              err.status = res.status;
+              throw err;
+            }
+            return json;
+          };
+
+          let response: any;
+          if (preferredKey) {
+            try {
+              response = await callEmbed(preferredKey.key);
+              updateApiKeyStatus(preferredKey.id, 'active');
+            } catch {
+              response = await executeWithKeyRotation((key) => callEmbed(key));
+            }
+          } else {
             response = await executeWithKeyRotation((key) => callEmbed(key));
           }
-        } else {
-          response = await executeWithKeyRotation((key) => callEmbed(key));
-        }
 
-        const embeddings = response.embeddings ?? [];
-        for (let j = 0; j < batch.texts.length; j++) {
-          const values = embeddings[j]?.values;
-          if (Array.isArray(values) && values.length > 0) {
-            const origIdx = missingIndices[batch.start + j];
-            const hash = missingHashes[batch.start + j];
-            results[origIdx] = values;
-            if (embeddingCache.size >= MAX_EMBEDDING_CACHE) {
-              const oldestKey = embeddingCache.keys().next().value;
-              if (oldestKey) embeddingCache.delete(oldestKey);
+          const embeddings = response.embeddings ?? [];
+          for (let j = 0; j < batch.texts.length; j++) {
+            const values = embeddings[j]?.values;
+            if (Array.isArray(values) && values.length > 0) {
+              const origIdx = batch.indices[j];
+              const hash = batch.hashes[j];
+              results[origIdx] = values;
+              if (embeddingCache.size >= MAX_EMBEDDING_CACHE) {
+                const oldestKey = embeddingCache.keys().next().value;
+                if (oldestKey) embeddingCache.delete(oldestKey);
+              }
+              embeddingCache.set(hash, values);
+              newIdbEntries.push({ hash, vector: values });
             }
-            embeddingCache.set(hash, values);
           }
+        } catch {
+          // If embedding fails across keys, lexical RRF is used as fallback.
         }
-      } catch {
-        // If embedding fails across keys, lexical RRF is used as fallback.
-      }
-    })
-  );
+      })
+    );
+
+    if (newIdbEntries.length > 0) {
+      void saveEmbeddingsBatchToIDB(newIdbEntries);
+    }
+  }
 
   return results;
+}
+
+const FILE_SEARCH_FALLBACK_MODELS = [
+  'gemini-3-flash-preview',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+];
+
+/**
+ * Ensures a Gemini File Search Store exists and indexes the source's text using gemini-embedding-2.
+ * Note: File Search Stores are project-scoped to the API key that created them.
+ */
+async function ensureFileSearchStoreForSources(
+  sources: Source[]
+): Promise<{ storeNames: string[]; ownerKey: string } | null> {
+  const activeKeys = getStoredApiKeys().filter((k) => k.status !== 'invalid');
+  if (activeKeys.length === 0) return null;
+
+  // Prefer a key that already owns stores for these sources
+  const existingOwnerId = sources.find((s) => s.fileSearchStore?.ownerKeyId)?.fileSearchStore
+    ?.ownerKeyId;
+  const ownerRecord =
+    activeKeys.find((k) => k.id === existingOwnerId) || activeKeys[0];
+
+  const storeNames: string[] = [];
+
+  for (const src of sources) {
+    if (
+      src.fileSearchStore?.storeName &&
+      src.fileSearchStore.ownerKeyId === ownerRecord.id
+    ) {
+      storeNames.push(src.fileSearchStore.storeName);
+      continue;
+    }
+
+    // Create File Search Store with gemini-embedding-2
+    const createRes = await fetch(
+      `${GEMINI_API_BASE}/fileSearchStores?key=${ownerRecord.key}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: src.title.slice(0, 60),
+          embeddingModel: `models/${RAG_EMBEDDING_MODEL}`,
+        }),
+      }
+    );
+    const storeJson = await createRes.json();
+    if (!createRes.ok || !storeJson.name) {
+      throw new Error(storeJson.error?.message || 'Failed to create Gemini File Search Store');
+    }
+
+    const storeName = storeJson.name as string;
+    const contentBlob = new Blob([src.content], { type: 'text/plain' });
+
+    const startUpload = await fetch(
+      `https://generativelanguage.googleapis.com/upload/v1beta/${storeName}:uploadToFileSearchStore?key=${ownerRecord.key}`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Goog-Upload-Protocol': 'resumable',
+          'X-Goog-Upload-Command': 'start',
+          'X-Goog-Upload-Header-Content-Length': String(contentBlob.size),
+          'X-Goog-Upload-Header-Content-Type': 'text/plain',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ displayName: `${src.title}.txt` }),
+      }
+    );
+    const uploadUrl = startUpload.headers.get('x-goog-upload-url');
+    if (!uploadUrl) {
+      throw new Error('Failed to start File Search upload');
+    }
+
+    const finRes = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        'X-Goog-Upload-Offset': '0',
+        'X-Goog-Upload-Command': 'upload, finalize',
+      },
+      body: contentBlob,
+    });
+    let op = await finRes.json();
+
+    // Poll up to 120s for server-side chunking & embedding
+    const deadline = Date.now() + 120_000;
+    while (op && !op.done && op.name && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const poll = await fetch(`${GEMINI_API_BASE}/${op.name}?key=${ownerRecord.key}`);
+      op = await poll.json();
+    }
+
+    src.fileSearchStore = {
+      storeName,
+      ownerKeyId: ownerRecord.id,
+      indexedAt: new Date().toISOString(),
+    };
+    storeNames.push(storeName);
+  }
+
+  return { storeNames, ownerKey: ownerRecord.key };
 }
 
 function resolveEffectiveThinkingLevel(
@@ -348,14 +494,151 @@ export async function queryGroundedChatClient(params: {
     throw new Error(validationErr);
   }
 
-  const modelToUse = overrideModel || getSelectedModel();
+  const primaryModel = overrideModel || getSelectedModel();
   const draftingMode = isStyleDraftingMode(customInstructions, question);
   const thinkingLevel = resolveEffectiveThinkingLevel(customInstructions, question);
   const ragCharBudget = draftingMode ? 24_000 : LONG_CONTEXT_CHAR_BUDGET;
+  const retrievalEngine = getRetrievalEngine();
 
-  // 2-Stage Adaptive Hybrid RAG:
+  const tryGenerateForModel = async (
+    targetModel: string,
+    basePayload: Record<string, unknown>,
+    baseGenConfig: Record<string, unknown>,
+    forcedKey?: string
+  ) => {
+    const thinkingCfg = buildThinkingConfigForModel(targetModel, thinkingLevel);
+    const payload = {
+      ...basePayload,
+      generationConfig: {
+        ...baseGenConfig,
+        ...(thinkingCfg ? { thinkingConfig: thinkingCfg } : {}),
+      },
+    };
+
+    const run = (p: Record<string, unknown>) =>
+      forcedKey
+        ? callGeminiGenerate(forcedKey, targetModel, p)
+        : executeWithKeyRotation((key) => callGeminiGenerate(key, targetModel, p));
+
+    try {
+      return await run(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (thinkingLevel === 'minimal' && /minimal is not supported/i.test(msg)) {
+        const fallbackThinking = buildThinkingConfigForModel(targetModel, 'low');
+        const retryPayload = {
+          ...basePayload,
+          generationConfig: {
+            ...baseGenConfig,
+            ...(fallbackThinking ? { thinkingConfig: fallbackThinking } : {}),
+          },
+        };
+        return await run(retryPayload);
+      }
+      throw err;
+    }
+  };
+
+  const generateWithResilience = async (
+    basePayload: Record<string, unknown>,
+    baseGenConfig: Record<string, unknown>,
+    forcedKey?: string
+  ): Promise<{ json: any; modelUsed: string }> => {
+    const autoFallback = getAutoModelFallback();
+    const candidates = autoFallback
+      ? [
+          primaryModel,
+          ...FILE_SEARCH_FALLBACK_MODELS.filter((m) => m !== primaryModel),
+        ]
+      : [primaryModel];
+
+    let lastErr: unknown;
+    for (const candidateModel of candidates) {
+      try {
+        const json = await tryGenerateForModel(
+          candidateModel,
+          basePayload,
+          baseGenConfig,
+          forcedKey
+        );
+        return { json, modelUsed: candidateModel };
+      } catch (err) {
+        lastErr = err;
+        const status = (err as GeminiApiError)?.status;
+        const msg = err instanceof Error ? err.message : '';
+        const shouldFallbackModel =
+          autoFallback &&
+          (status === 503 ||
+            status === 429 ||
+            status === 404 ||
+            /UNAVAILABLE|high demand|quota|not found/i.test(msg));
+        if (!shouldFallbackModel) {
+          throw err;
+        }
+        console.warn(
+          `[Gemini Model Fallback] ${candidateModel} unavailable (${status || msg}). Switching to next model...`
+        );
+      }
+    }
+    throw lastErr;
+  };
+
+  // Optional Gemini File Search API path (when user selects Gemini File Search Store & model supports it)
+  if (
+    retrievalEngine === 'file-search' &&
+    getTotalSelectedChars(selectedSources) > LONG_CONTEXT_CHAR_BUDGET &&
+    !primaryModel.includes('robotics')
+  ) {
+    const storeInfo = await ensureFileSearchStoreForSources(selectedSources);
+    if (storeInfo && storeInfo.storeNames.length > 0) {
+      const lengthInstruction =
+        customInstructions.responseLength === 'longer'
+          ? 'Provide a thorough, complete response.'
+          : customInstructions.responseLength === 'shorter'
+            ? 'Keep the response concise and tight.'
+            : 'Use an appropriate balanced length.';
+      const fsSystem = draftingMode
+        ? [
+            'MANDATORY USER CUSTOM INSTRUCTIONS:',
+            customInstructions.customText.trim(),
+            '',
+            'STYLE & GROUNDING RULES:',
+            '1. Retrieve sample reports from the File Search tool and strictly mirror their structure, section labels, and medical lexicon.',
+            '2. Do NOT copy patient dates, patient IDs, ages/genders, or doctor signatures from sample reports.',
+            '3. Do NOT add artificial markdown headings (#, ##) or bold wrappers inside the drafted report unless present in the sample reports.',
+            `4. ${lengthInstruction}`,
+          ].join('\n')
+        : buildGroundedSystemInstruction(customInstructions, selectedSources);
+
+      const { json: fsJson, modelUsed: fsModelUsed } = await generateWithResilience(
+        {
+          systemInstruction: { parts: [{ text: fsSystem }] },
+          contents: [{ role: 'user', parts: [{ text: question }] }],
+          tools: [{ fileSearch: { fileSearchStoreNames: storeInfo.storeNames, topK: 12 } }],
+        },
+        {},
+        storeInfo.ownerKey
+      );
+
+      const fsText = extractResponseText(fsJson);
+      if (!fsText) {
+        throw new Error('Gemini File Search returned an empty answer.');
+      }
+
+      return {
+        answer: fsText,
+        insufficientContext: false,
+        citations: [],
+        usedSourceCount: selectedSources.length,
+        retrievalMode: 'file-search',
+        modelUsed: fsModelUsed,
+      };
+    }
+  }
+
+  // 2-Stage Adaptive Hybrid RAG (Default — works across ALL rotated API keys & models):
   // Under LONG_CONTEXT_CHAR_BUDGET: lossless full context
-  // Over LONG_CONTEXT_CHAR_BUDGET: Stage-1 BM25 pre-filter -> Stage-2 parallel gemini-embedding-2 -> RRF + expansion
+  // Over LONG_CONTEXT_CHAR_BUDGET: Stage-1 BM25 pre-filter -> Stage-2 parallel gemini-embedding-2 (with IndexedDB cache) -> RRF + expansion
   let queryEmbedding: number[] | null = null;
   const passageEmbeddings = new Map<string, number[]>();
 
@@ -364,7 +647,7 @@ export async function queryGroundedChatClient(params: {
       const { candidates, distilledQuery } = preFilterLexicalCandidates({
         query: question,
         sources: selectedSources,
-        maxCandidates: 120,
+        maxCandidates: draftingMode ? 75 : 100,
       });
       const textsToEmbed = [
         distilledQuery,
@@ -398,42 +681,6 @@ export async function queryGroundedChatClient(params: {
           .join('\n\n')
       : 'None (start of conversation).';
 
-  const generateWithThinkingFallback = async (
-    basePayload: Record<string, unknown>,
-    baseGenConfig: Record<string, unknown>
-  ) => {
-    const thinkingCfg = buildThinkingConfigForModel(modelToUse, thinkingLevel);
-    const payload = {
-      ...basePayload,
-      generationConfig: {
-        ...baseGenConfig,
-        ...(thinkingCfg ? { thinkingConfig: thinkingCfg } : {}),
-      },
-    };
-
-    try {
-      return await executeWithKeyRotation((key) =>
-        callGeminiGenerate(key, modelToUse, payload)
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (thinkingLevel === 'minimal' && /minimal is not supported/i.test(msg)) {
-        const fallbackThinking = buildThinkingConfigForModel(modelToUse, 'low');
-        const retryPayload = {
-          ...basePayload,
-          generationConfig: {
-            ...baseGenConfig,
-            ...(fallbackThinking ? { thinkingConfig: fallbackThinking } : {}),
-          },
-        };
-        return await executeWithKeyRotation((key) =>
-          callGeminiGenerate(key, modelToUse, retryPayload)
-        );
-      }
-      throw err;
-    }
-  };
-
   if (draftingMode) {
     const lengthInstruction =
       customInstructions.responseLength === 'longer'
@@ -450,9 +697,10 @@ export async function queryGroundedChatClient(params: {
       '',
       'REFERENCE DOCUMENT & STYLE RULES:',
       '1. Use the SELECTED SOURCES below as your template database for report structure, section labels, medical terminology, lexicon, and phrasing.',
-      '2. Do NOT add artificial markdown headings (#, ##), extra bullet wrappers, or [1]/[2] citation brackets inside a drafted report unless present in the uploaded sample reports or explicitly requested.',
-      '3. If the user explicitly asks for an additional section (e.g., "Attending Feedback & Teaching Points"), include it cleanly after the main output.',
-      `4. ${lengthInstruction}`,
+      '2. Do NOT copy patient dates, patient IDs, ages/genders, or doctor names/signatures from the sample reports.',
+      '3. Do NOT add artificial markdown headings (#, ##), bold labels (**...**), or [1]/[2] citation brackets inside a drafted report unless present in the uploaded sample reports or explicitly requested.',
+      '4. If the user explicitly asks for an additional section (e.g., "Attending Feedback & Teaching Points"), include it cleanly after the main output.',
+      `5. ${lengthInstruction}`,
     ].join('\n');
 
     const userPrompt = [
@@ -466,7 +714,7 @@ export async function queryGroundedChatClient(params: {
       question,
     ].join('\n');
 
-    const responseJson = await generateWithThinkingFallback(
+    const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
       {
         systemInstruction: { parts: [{ text: systemInstructionText }] },
         contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
@@ -487,7 +735,7 @@ export async function queryGroundedChatClient(params: {
       retrievalMode: selection.mode,
       passagesUsed: selection.passagesUsed,
       totalPassages: selection.totalPassages,
-      modelUsed: modelToUse,
+      modelUsed: actualModelUsed,
     };
   }
 
@@ -509,7 +757,7 @@ export async function queryGroundedChatClient(params: {
     'Return a JSON object with "answer", "insufficientContext", and "citations". Cite every factual statement inline with [1], [2], etc., matching exact sourceId, passageId, and verbatim exactQuote from the SELECTED SOURCES above.',
   ].join('\n');
 
-  const responseJson = await generateWithThinkingFallback(
+  const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
     {
       systemInstruction: { parts: [{ text: systemInstructionText }] },
       contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
@@ -597,7 +845,7 @@ export async function queryGroundedChatClient(params: {
     retrievalMode: selection.mode,
     passagesUsed: selection.passagesUsed,
     totalPassages: selection.totalPassages,
-    modelUsed: modelToUse,
+    modelUsed: actualModelUsed,
   };
 }
 

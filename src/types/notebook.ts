@@ -24,6 +24,11 @@ export interface Source {
   selected: boolean;
   wordCount: number;
   addedAt: string;
+  fileSearchStore?: {
+    storeName: string;
+    ownerKeyId: string;
+    indexedAt: string;
+  };
 }
 
 export type GoalPreset = 'default' | 'learning-guide' | 'custom';
@@ -44,7 +49,7 @@ export interface Citation {
   explanation?: string;
 }
 
-export type RetrievalMode = 'long-context' | 'hybrid-rag';
+export type RetrievalMode = 'long-context' | 'hybrid-rag' | 'file-search';
 
 export interface ChatMessage {
   id: string;
@@ -56,6 +61,7 @@ export interface ChatMessage {
   retrievalMode?: RetrievalMode;
   passagesUsed?: number;
   totalPassages?: number;
+  modelUsed?: string;
   createdAt: string;
   error?: string;
 }

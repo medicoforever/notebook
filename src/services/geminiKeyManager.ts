@@ -17,6 +17,7 @@ export interface ModelOption {
 }
 
 export type ThinkingLevelOption = 'auto' | 'minimal' | 'low' | 'medium' | 'high';
+export type RetrievalEngineOption = 'hybrid-rag' | 'file-search';
 
 export const AVAILABLE_MODELS: ModelOption[] = [
   {
@@ -96,12 +97,14 @@ export const AVAILABLE_MODELS: ModelOption[] = [
 
 export const RAG_EMBEDDING_MODEL = 'gemini-embedding-2';
 export const DEFAULT_MODEL = 'gemini-4-hydrogen';
-export const DEFAULT_THINKING_LEVEL: ThinkingLevelOption = 'low';
+export const DEFAULT_THINKING_LEVEL: ThinkingLevelOption = 'auto';
 
 const STORAGE_KEYS = {
   API_KEYS: 'sourcenotebook_api_keys_v1',
   SELECTED_MODEL: 'sourcenotebook_selected_model_v1',
   THINKING_LEVEL: 'sourcenotebook_thinking_level_v1',
+  RETRIEVAL_ENGINE: 'sourcenotebook_retrieval_engine_v1',
+  AUTO_MODEL_FALLBACK: 'sourcenotebook_auto_model_fallback_v1',
 };
 
 export function getStoredApiKeys(): ApiKeyRecord[] {
@@ -281,6 +284,42 @@ export function saveSelectedThinkingLevel(level: ThinkingLevelOption): void {
     window.localStorage.setItem(STORAGE_KEYS.THINKING_LEVEL, level);
   } catch (err) {
     console.error('Failed to save thinking level:', err);
+  }
+}
+
+export function getRetrievalEngine(): RetrievalEngineOption {
+  try {
+    const saved = window.localStorage.getItem(STORAGE_KEYS.RETRIEVAL_ENGINE);
+    if (saved === 'hybrid-rag' || saved === 'file-search') return saved;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'hybrid-rag';
+}
+
+export function saveRetrievalEngine(engine: RetrievalEngineOption): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.RETRIEVAL_ENGINE, engine);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getAutoModelFallback(): boolean {
+  try {
+    const saved = window.localStorage.getItem(STORAGE_KEYS.AUTO_MODEL_FALLBACK);
+    if (saved === 'false') return false;
+  } catch {
+    // Ignore storage errors
+  }
+  return true;
+}
+
+export function saveAutoModelFallback(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.AUTO_MODEL_FALLBACK, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
   }
 }
 
