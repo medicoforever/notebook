@@ -10,17 +10,21 @@ import {
   validateCustomInstructions,
 } from '../utils/promptBuilder';
 import { ModelSelector } from './ModelSelector';
+import { RetrievalSpectrumSection } from './RetrievalSpectrumSection';
 import {
   getAutoModelFallback,
   getFileSearchCitationsEnabled,
   getRetrievalEngine,
+  getRetrievalTuningConfig,
   getStreamingEnabled,
   getStyleModeCitationsEnabled,
   getVisualPdfEnabled,
   RetrievalEngineOption,
+  RetrievalTuningConfig,
   saveAutoModelFallback,
   saveFileSearchCitationsEnabled,
   saveRetrievalEngine,
+  saveRetrievalTuningConfig,
   saveStreamingEnabled,
   saveStyleModeCitationsEnabled,
   saveVisualPdfEnabled,
@@ -99,6 +103,9 @@ export function ConfigureChatModal({
     getStyleModeCitationsEnabled()
   );
   const [visualPdfEnabled, setVisualPdfEnabled] = useState<boolean>(getVisualPdfEnabled());
+  const [retrievalTuning, setRetrievalTuning] = useState<RetrievalTuningConfig>(
+    getRetrievalTuningConfig()
+  );
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -112,6 +119,7 @@ export function ConfigureChatModal({
     setFileSearchCitations(getFileSearchCitationsEnabled());
     setStyleModeCitations(getStyleModeCitationsEnabled());
     setVisualPdfEnabled(getVisualPdfEnabled());
+    setRetrievalTuning(getRetrievalTuningConfig());
     setError(null);
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -357,6 +365,15 @@ export function ConfigureChatModal({
                   Auto-fallback to healthy Flash models if selected model returns 503/429
                 </span>
               </label>
+
+              <RetrievalSpectrumSection
+                tuning={retrievalTuning}
+                retrievalEngine={retrievalEngine}
+                onChange={(next) => {
+                  setRetrievalTuning(next);
+                  saveRetrievalTuningConfig(next);
+                }}
+              />
 
               <div className="pt-2 border-t border-slate-200/70 space-y-1.5">
                 <p className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">

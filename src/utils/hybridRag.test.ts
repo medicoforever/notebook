@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   cosineSimilarity,
+  decomposeClinicalFindings,
+  resolveAdaptiveRetrievalParams,
   selectGroundedPassages,
   verifyAndAlignCitations,
 } from './hybridRag';
+import { DEFAULT_RETRIEVAL_TUNING } from '../services/geminiKeyManager';
 import type { Source } from '../types/notebook';
 
 function makeSource(id: string, title: string, texts: string[]): Source {
@@ -93,4 +96,48 @@ test('verifyAndAlignCitations realigns off-by-one passageId to the passage conta
   assert.equal(aligned.length, 1);
   assert.equal(aligned[0].passageId, 'P2');
   assert.equal(aligned[0].sourceTitle, 'SLA');
+});
+
+test('decomposeClinicalFindings preserves Clinical profile clinical findings and strips boilerplate prefix', () => {
+  const query = `Prompt wrapper {MRI SCAN OF RIGHT SHOULDER JOINT
+
+Technique: PD fs in all planes, T1 sagittal and CT correlation
+
+Clinical profile - Electric shock today morning, Increased signal changes in the PD sequence are noted involving the posterior and posterolateral aspect of the subscapularis muscle.
+
+LHBT tendinosis is noted, and signal changes are also noted in the bicipital groove region.
+
+A mildly displaced fracture is noted involving the inferior labrum.}`;
+
+  const findings = decomposeClinicalFindings(query, 24);
+  assert.equal(findings.length, 3);
+  assert.ok(
+    findings[0].startsWith('Electric shock today morning'),
+    `Expected stripped clinical finding line, got: ${findings[0]}`
+  );
+  assert.ok(findings[0].includes('subscapularis muscle'));
+});
+
+test('resolveAdaptiveRetrievalParams scales up automatically for complex multi-finding MRI queries', () => {
+  const simple = resolveAdaptiveRetrievalParams({
+    query: '{MRI right ankle - plantar bursitis}',
+    draftingMode: true,
+    config: DEFAULT_RETRIEVAL_TUNING,
+  });
+
+  const complexLines = Array.from(
+    { length: 11 },
+    (_, i) => `Finding ${i + 1}: high-grade tear measuring ${i + 2}.4 mm at PD fs sequence.`
+  ).join('\n\n');
+  const complex = resolveAdaptiveRetrievalParams({
+    query: `{${complexLines}}`,
+    draftingMode: true,
+    config: DEFAULT_RETRIEVAL_TUNING,
+  });
+
+  assert.equal(simple.maxCandidates, 45);
+  assert.ok(complex.maxCandidates >= 110);
+  assert.ok(complex.charBudget > simple.charBudget);
+  assert.ok(complex.fileSearchTopK > simple.fileSearchTopK);
+  assert.equal(complex.rrfBalance, 'keyword-heavy');
 });

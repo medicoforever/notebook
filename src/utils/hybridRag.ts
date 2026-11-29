@@ -4,6 +4,10 @@ import type {
   Source,
   SourcePassage,
 } from '../types/notebook';
+import type {
+  RetrievalTuningConfig,
+  RrfBalanceMode,
+} from '../services/geminiKeyManager';
 import { findQuoteRange } from './sourceChunking';
 
 /**
@@ -72,34 +76,165 @@ export function extractRetrievalQuery(rawQuery: string): string {
 /**
  * Splits a complex multi-pathology query into atomic clinical finding sub-queries
  * so every distinct pathology gets equal retrieval coverage rather than being averaged out.
+ * Strips narrative prefixes like "Clinical profile -" instead of dropping the clinical finding text.
  */
-export function decomposeClinicalFindings(rawQuery: string): string[] {
+export function decomposeClinicalFindings(rawQuery: string, maxSubQueries = 20): string[] {
   const distilled = extractRetrievalQuery(rawQuery);
   const lines = distilled
     .split(/\n+/)
-    .map((l) => l.trim())
+    .map((l) =>
+      l
+        .trim()
+        .replace(/^(?:Clinical profile|Clinical history|History|Indication|Findings)\s*[-:]\s*/i, '')
+        .trim()
+    )
     .filter(
       (l) =>
         l.length >= 12 &&
-        !/^(MRI SCAN OF|Technique:|Clinical profile\s*[-:]|MRI right|MRI left)/i.test(l)
+        !/^(?:MRI SCAN OF|Technique\s*[-:]|MRI right|MRI left)/i.test(l)
     );
 
   if (lines.length >= 3) {
-    return lines.slice(0, 14);
+    return lines.slice(0, maxSubQueries);
   }
 
   // Also split long single-paragraph queries on sentence boundaries if > 240 chars
   if (distilled.length > 240) {
     const sentences = distilled
       .split(/(?<=[.!?])\s+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length >= 12);
+      .map((s) =>
+        s
+          .trim()
+          .replace(/^(?:Clinical profile|Clinical history|History|Indication|Findings)\s*[-:]\s*/i, '')
+          .trim()
+      )
+      .filter(
+        (s) =>
+          s.length >= 12 &&
+          !/^(?:MRI SCAN OF|Technique\s*[-:]|MRI right|MRI left)/i.test(s)
+      );
     if (sentences.length >= 3) {
-      return sentences.slice(0, 14);
+      return sentences.slice(0, maxSubQueries);
     }
   }
 
   return [distilled];
+}
+
+export interface ResolvedRetrievalParams {
+  presetUsed: RetrievalTuningConfig['preset'];
+  subQueryCount: number;
+  maxCandidates: number;
+  maxSubQueries: number;
+  perFindingLexicalCap: number;
+  charBudget: number;
+  neighborWindow: 0 | 1 | 2;
+  rrfBalance: RrfBalanceMode;
+  semanticWeight: number;
+  lexicalWeight: number;
+  fileSearchTopK: number;
+  longContextBypassChars: number;
+}
+
+export function rrfWeightsForMode(mode: RrfBalanceMode): {
+  semanticWeight: number;
+  lexicalWeight: number;
+} {
+  if (mode === 'semantic-heavy') {
+    return { semanticWeight: 1.6, lexicalWeight: 0.9 };
+  }
+  if (mode === 'keyword-heavy') {
+    return { semanticWeight: 1.15, lexicalWeight: 1.45 };
+  }
+  return { semanticWeight: 1.35, lexicalWeight: 1.2 };
+}
+
+/**
+ * Resolves effective RAG parameters based on preset ('auto' scales dynamically
+ * with decomposed finding count, exact medical codes/measurements, and drafting mode).
+ */
+export function resolveAdaptiveRetrievalParams(params: {
+  query: string;
+  draftingMode: boolean;
+  config: RetrievalTuningConfig;
+}): ResolvedRetrievalParams {
+  const { query, draftingMode, config } = params;
+  const distilled = extractRetrievalQuery(query);
+  const detectedFindings = decomposeClinicalFindings(query, 24);
+  const subQueryCount = detectedFindings.length;
+  const hasExactClinicalTokens =
+    /\b(?:\d+(?:\.\d+)?\s*(?:mm|cm|ml)|grade\s*(?:i+|v|\d+[ab]?)|type\s*(?:i+|v|\d+)|lhbt|ighl|ac\b|pd\b|fs\b|pcl|acl|mcl|lcl)\b/i.test(
+      distilled
+    );
+
+  if (config.preset !== 'auto') {
+    const weights = rrfWeightsForMode(config.rrfBalance);
+    return {
+      presetUsed: config.preset,
+      subQueryCount,
+      maxCandidates: config.maxCandidates,
+      maxSubQueries: config.maxSubQueries,
+      perFindingLexicalCap: config.perFindingLexicalCap,
+      charBudget: config.charBudget,
+      neighborWindow: config.neighborWindow,
+      rrfBalance: config.rrfBalance,
+      semanticWeight: weights.semanticWeight,
+      lexicalWeight: weights.lexicalWeight,
+      fileSearchTopK: config.fileSearchTopK,
+      longContextBypassChars: config.longContextBypassChars,
+    };
+  }
+
+  // Adaptive spectrum based on query complexity
+  let maxCandidates: number;
+  let maxSubQueries: number;
+  let perFindingLexicalCap: number;
+  let charBudget: number;
+  let neighborWindow: 0 | 1 | 2;
+  let rrfBalance: RrfBalanceMode;
+  let fileSearchTopK: number;
+
+  if (subQueryCount <= 2 && distilled.length < 320) {
+    maxCandidates = 45;
+    maxSubQueries = 6;
+    perFindingLexicalCap = 15;
+    charBudget = draftingMode ? 18_000 : 28_000;
+    neighborWindow = 2;
+    rrfBalance = hasExactClinicalTokens ? 'balanced' : 'semantic-heavy';
+    fileSearchTopK = 12;
+  } else if (subQueryCount <= 8 && distilled.length < 900) {
+    maxCandidates = 80;
+    maxSubQueries = 14;
+    perFindingLexicalCap = 10;
+    charBudget = draftingMode ? 30_000 : 45_000;
+    neighborWindow = 1;
+    rrfBalance = hasExactClinicalTokens ? 'keyword-heavy' : 'balanced';
+    fileSearchTopK = 18;
+  } else {
+    maxCandidates = Math.max(100, Math.min(160, subQueryCount * 10));
+    maxSubQueries = 24;
+    perFindingLexicalCap = 12;
+    charBudget = draftingMode ? 48_000 : 58_000;
+    neighborWindow = 1;
+    rrfBalance = hasExactClinicalTokens ? 'keyword-heavy' : 'balanced';
+    fileSearchTopK = 28;
+  }
+
+  const weights = rrfWeightsForMode(rrfBalance);
+  return {
+    presetUsed: 'auto',
+    subQueryCount,
+    maxCandidates,
+    maxSubQueries,
+    perFindingLexicalCap,
+    charBudget,
+    neighborWindow,
+    rrfBalance,
+    semanticWeight: weights.semanticWeight,
+    lexicalWeight: weights.lexicalWeight,
+    fileSearchTopK,
+    longContextBypassChars: config.longContextBypassChars,
+  };
 }
 
 export interface MultiFindingPreFilterResult {
@@ -119,9 +254,13 @@ export function preFilterMultiFindingCandidates(params: {
   query: string;
   sources: Source[];
   maxCandidates?: number;
+  maxSubQueries?: number;
+  perFindingLexicalCap?: number;
 }): MultiFindingPreFilterResult {
   const maxCandidates = params.maxCandidates ?? 65;
-  const subQueries = decomposeClinicalFindings(params.query);
+  const maxSubQueries = params.maxSubQueries ?? 20;
+  const perFindingCap = params.perFindingLexicalCap ?? 10;
+  const subQueries = decomposeClinicalFindings(params.query, maxSubQueries);
   const selectedSources = params.sources.filter((s) => s.selected);
 
   const flattened: Array<Omit<LexicalCandidate, 'lexicalScore'>> = [];
@@ -170,12 +309,12 @@ export function preFilterMultiFindingCandidates(params: {
       }))
       .filter((x) => x.lexicalScore > 0)
       .sort((a, b) => b.lexicalScore - a.lexicalScore)
-      .slice(0, 10);
+      .slice(0, perFindingCap);
   });
 
   const seenKeys = new Set<string>();
   const interleaved: LexicalCandidate[] = [];
-  for (let rank = 0; rank < 10 && interleaved.length < maxCandidates; rank++) {
+  for (let rank = 0; rank < perFindingCap && interleaved.length < maxCandidates; rank++) {
     for (
       let sqIdx = 0;
       sqIdx < perSubLexRanked.length && interleaved.length < maxCandidates;
@@ -208,8 +347,14 @@ export function selectMultiFindingPassages(params: {
   subQueryEmbeddings: Array<number[] | null>;
   passageEmbeddings: Map<string, number[]>;
   charBudget?: number;
+  semanticWeight?: number;
+  lexicalWeight?: number;
+  neighborWindow?: 0 | 1 | 2;
 }): HybridSelectionResult {
   const charBudget = params.charBudget ?? LONG_CONTEXT_CHAR_BUDGET;
+  const semanticWeight = params.semanticWeight ?? 1.35;
+  const lexicalWeight = params.lexicalWeight ?? 1.2;
+  const neighborWindow = params.neighborWindow ?? 1;
   const selectedSources = params.sources.filter((s) => s.selected);
   const { subQueries, candidates, totalPassages, idfMap } = params.preFilter;
 
@@ -241,8 +386,8 @@ export function selectMultiFindingPassages(params: {
       .map((x) => ({
         cand: x.cand,
         rrf:
-          (x.sem > 0 ? 1.35 / (60 + (sRank.get(x.cand.key) ?? 99)) : 0) +
-          (x.lex > 0 ? 1.2 / (60 + (lRank.get(x.cand.key) ?? 99)) : 0),
+          (x.sem > 0 ? semanticWeight / (60 + (sRank.get(x.cand.key) ?? 99)) : 0) +
+          (x.lex > 0 ? lexicalWeight / (60 + (lRank.get(x.cand.key) ?? 99)) : 0),
       }))
       .sort((a, b) => b.rrf - a.rrf);
   });
@@ -270,12 +415,14 @@ export function selectMultiFindingPassages(params: {
     if (pick) tryAdd(pick.cand.sourceIndex, pick.cand.passageIndex);
   }
 
-  // Pass 2: Expand +/-1 neighbors around rank-0 hits + add rank-1 hits
+  // Pass 2: Expand +/- neighbor passages around rank-0 hits + add rank-1 hits
   for (let sqIdx = 0; sqIdx < perSubQueryRanked.length; sqIdx++) {
     const pick0 = perSubQueryRanked[sqIdx][0];
-    if (pick0) {
-      tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex - 1);
-      tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex + 1);
+    if (pick0 && neighborWindow > 0) {
+      for (let offset = 1; offset <= neighborWindow; offset++) {
+        tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex - offset);
+        tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex + offset);
+      }
     }
     const pick1 = perSubQueryRanked[sqIdx][1];
     if (pick1) {
@@ -458,8 +605,14 @@ export function selectGroundedPassages(params: {
   queryEmbedding?: number[] | null;
   passageEmbeddings?: Map<string, number[]>;
   charBudget?: number;
+  semanticWeight?: number;
+  lexicalWeight?: number;
+  neighborWindow?: 0 | 1 | 2;
 }): HybridSelectionResult {
   const charBudget = params.charBudget ?? LONG_CONTEXT_CHAR_BUDGET;
+  const semanticWeight = params.semanticWeight ?? 1.35;
+  const lexicalWeight = params.lexicalWeight ?? 1.0;
+  const neighborWindow = params.neighborWindow ?? 1;
   const selectedSources = params.sources.filter((s) => s.selected);
 
   const flattened: FlattenedPassage[] = [];
@@ -528,13 +681,13 @@ export function selectGroundedPassages(params: {
       const sRank = semanticRank.get(entry.item.key) ?? totalDocs;
       const lRank = lexicalRank.get(entry.item.key) ?? totalDocs;
       const rrf =
-        (hasSemantic ? 1.35 / (60 + sRank) : 0) +
-        (entry.lexical > 0 ? 1.0 / (60 + lRank) : 0.1 / (60 + lRank));
+        (hasSemantic ? semanticWeight / (60 + sRank) : 0) +
+        (entry.lexical > 0 ? lexicalWeight / (60 + lRank) : 0.1 / (60 + lRank));
       return { ...entry, rrf };
     })
     .sort((a, b) => b.rrf - a.rrf);
 
-  // Pick top passages plus immediate neighbor context (+/-1 passage) up to charBudget
+  // Pick top passages plus immediate neighbor context up to charBudget
   const chosenKeys = new Set<string>();
   let usedChars = 0;
 
@@ -556,11 +709,15 @@ export function selectGroundedPassages(params: {
     const addedMain = tryAdd(entry.item.sourceIndex, entry.item.passageIndex);
     if (!addedMain) break;
     // Neighbor expansion preserves cross-paragraph continuity (e.g. full radiology report sections)
-    tryAdd(entry.item.sourceIndex, entry.item.passageIndex - 1);
-    tryAdd(entry.item.sourceIndex, entry.item.passageIndex + 1);
-    if (entry.item.passage.text.length < 900) {
-      tryAdd(entry.item.sourceIndex, entry.item.passageIndex - 2);
-      tryAdd(entry.item.sourceIndex, entry.item.passageIndex + 2);
+    if (neighborWindow > 0) {
+      for (let offset = 1; offset <= neighborWindow; offset++) {
+        tryAdd(entry.item.sourceIndex, entry.item.passageIndex - offset);
+        tryAdd(entry.item.sourceIndex, entry.item.passageIndex + offset);
+      }
+      if (neighborWindow === 1 && entry.item.passage.text.length < 900) {
+        tryAdd(entry.item.sourceIndex, entry.item.passageIndex - 2);
+        tryAdd(entry.item.sourceIndex, entry.item.passageIndex + 2);
+      }
     }
   }
 

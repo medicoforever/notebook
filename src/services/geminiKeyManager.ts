@@ -18,6 +18,21 @@ export interface ModelOption {
 
 export type ThinkingLevelOption = 'auto' | 'minimal' | 'low' | 'medium' | 'high';
 export type RetrievalEngineOption = 'hybrid-rag' | 'file-search';
+export type RetrievalSpectrumPreset = 'auto' | 'focused' | 'balanced' | 'exhaustive' | 'custom';
+export type RrfBalanceMode = 'semantic-heavy' | 'balanced' | 'keyword-heavy';
+
+export interface RetrievalTuningConfig {
+  preset: RetrievalSpectrumPreset;
+  maxCandidates: number;
+  maxSubQueries: number;
+  perFindingLexicalCap: number;
+  charBudget: number;
+  neighborWindow: 0 | 1 | 2;
+  rrfBalance: RrfBalanceMode;
+  fileSearchTopK: number;
+  longContextBypassChars: number;
+  passageChunkSize: 600 | 900 | 1200 | 1500;
+}
 
 export const AVAILABLE_MODELS: ModelOption[] = [
   {
@@ -109,6 +124,91 @@ const STORAGE_KEYS = {
   STYLE_MODE_CITATIONS: 'sourcenotebook_style_mode_citations_v1',
   VISUAL_PDF_ENABLED: 'sourcenotebook_visual_pdf_enabled_v1',
   STREAMING_ENABLED: 'sourcenotebook_streaming_enabled_v1',
+  RETRIEVAL_TUNING: 'sourcenotebook_retrieval_tuning_v1',
+};
+
+export const RETRIEVAL_SPECTRUM_PRESETS: Record<
+  Exclude<RetrievalSpectrumPreset, 'custom'>,
+  Omit<RetrievalTuningConfig, 'preset' | 'longContextBypassChars' | 'passageChunkSize'> & {
+    label: string;
+    shortDesc: string;
+    whenToUse: string;
+    outputImpact: string;
+  }
+> = {
+  auto: {
+    label: 'Auto Adaptive',
+    shortDesc: 'Auto-scales by query length & finding count',
+    whenToUse:
+      'Best default for mixed notebooks: keeps 1–2 finding queries fast while automatically widening search for 10+ finding MRI/CT reports.',
+    outputImpact:
+      'Inspects decomposed clinical findings and exact codes/measurements, expanding candidate pool, character budget, and File Search topK on complex prompts.',
+    maxCandidates: 80,
+    maxSubQueries: 20,
+    perFindingLexicalCap: 12,
+    charBudget: 32_000,
+    neighborWindow: 1,
+    rrfBalance: 'balanced',
+    fileSearchTopK: 20,
+  },
+  focused: {
+    label: 'Focused · Simple',
+    shortDesc: '1–3 findings · Tight & fast',
+    whenToUse:
+      'Short single-pathology lookups or simple Q&A where pulling too many unrelated templates would distract the model.',
+    outputImpact:
+      'Shortlists fewer candidates (45) for lower latency, pulls broader ±2 neighbors around top matches, and favors semantic phrasing for rough resident descriptions.',
+    maxCandidates: 45,
+    maxSubQueries: 6,
+    perFindingLexicalCap: 15,
+    charBudget: 16_000,
+    neighborWindow: 2,
+    rrfBalance: 'semantic-heavy',
+    fileSearchTopK: 10,
+  },
+  balanced: {
+    label: 'Balanced',
+    shortDesc: '4–9 findings · Standard mix',
+    whenToUse:
+      'Moderate multi-part reports or general multi-document questions needing equal weight between meaning and exact medical terms.',
+    outputImpact:
+      'Sends 75 shortlisted passages to gemini-embedding-2 across up to 14 finding lines with ±1 surrounding context chunks (28k char cap).',
+    maxCandidates: 75,
+    maxSubQueries: 14,
+    perFindingLexicalCap: 10,
+    charBudget: 28_000,
+    neighborWindow: 1,
+    rrfBalance: 'balanced',
+    fileSearchTopK: 16,
+  },
+  exhaustive: {
+    label: 'Exhaustive · Complex',
+    shortDesc: '10–25+ findings · 50 PDFs',
+    whenToUse:
+      'Dense multi-pathology reports (e.g., shoulder MRI + labrum + clinical history + AC joint measurements) or large multi-source notebooks.',
+    outputImpact:
+      'Widens Stage-1 shortlist to 150 candidates across up to 24 findings, prioritizes exact medical acronyms/measurements, and allocates 50k chars so rare findings are never starved.',
+    maxCandidates: 150,
+    maxSubQueries: 24,
+    perFindingLexicalCap: 12,
+    charBudget: 50_000,
+    neighborWindow: 1,
+    rrfBalance: 'keyword-heavy',
+    fileSearchTopK: 28,
+  },
+};
+
+export const DEFAULT_RETRIEVAL_TUNING: RetrievalTuningConfig = {
+  preset: 'auto',
+  maxCandidates: 80,
+  maxSubQueries: 20,
+  perFindingLexicalCap: 12,
+  charBudget: 32_000,
+  neighborWindow: 1,
+  rrfBalance: 'balanced',
+  fileSearchTopK: 20,
+  longContextBypassChars: 60_000,
+  passageChunkSize: 900,
 };
 
 export function getStoredApiKeys(): ApiKeyRecord[] {
@@ -376,6 +476,84 @@ export function getStreamingEnabled(): boolean {
 
 export function saveStreamingEnabled(enabled: boolean): void {
   saveBoolSetting(STORAGE_KEYS.STREAMING_ENABLED, enabled);
+}
+
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof val === 'number' ? Math.round(val) : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function getRetrievalTuningConfig(): RetrievalTuningConfig {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.RETRIEVAL_TUNING);
+    if (!raw) return { ...DEFAULT_RETRIEVAL_TUNING };
+    const parsed = JSON.parse(raw) as Partial<RetrievalTuningConfig>;
+    const preset: RetrievalSpectrumPreset =
+      parsed.preset === 'auto' ||
+      parsed.preset === 'focused' ||
+      parsed.preset === 'balanced' ||
+      parsed.preset === 'exhaustive' ||
+      parsed.preset === 'custom'
+        ? parsed.preset
+        : 'auto';
+    const neighborWindow: 0 | 1 | 2 =
+      parsed.neighborWindow === 0 || parsed.neighborWindow === 1 || parsed.neighborWindow === 2
+        ? parsed.neighborWindow
+        : DEFAULT_RETRIEVAL_TUNING.neighborWindow;
+    const rrfBalance: RrfBalanceMode =
+      parsed.rrfBalance === 'semantic-heavy' ||
+      parsed.rrfBalance === 'balanced' ||
+      parsed.rrfBalance === 'keyword-heavy'
+        ? parsed.rrfBalance
+        : DEFAULT_RETRIEVAL_TUNING.rrfBalance;
+    const passageChunkSize: 600 | 900 | 1200 | 1500 =
+      parsed.passageChunkSize === 600 ||
+      parsed.passageChunkSize === 900 ||
+      parsed.passageChunkSize === 1200 ||
+      parsed.passageChunkSize === 1500
+        ? parsed.passageChunkSize
+        : DEFAULT_RETRIEVAL_TUNING.passageChunkSize;
+
+    return {
+      preset,
+      maxCandidates: clampInt(parsed.maxCandidates, 35, 180, DEFAULT_RETRIEVAL_TUNING.maxCandidates),
+      maxSubQueries: clampInt(parsed.maxSubQueries, 4, 24, DEFAULT_RETRIEVAL_TUNING.maxSubQueries),
+      perFindingLexicalCap: clampInt(
+        parsed.perFindingLexicalCap,
+        5,
+        20,
+        DEFAULT_RETRIEVAL_TUNING.perFindingLexicalCap
+      ),
+      charBudget: clampInt(parsed.charBudget, 12_000, 60_000, DEFAULT_RETRIEVAL_TUNING.charBudget),
+      neighborWindow,
+      rrfBalance,
+      fileSearchTopK: clampInt(parsed.fileSearchTopK, 8, 36, DEFAULT_RETRIEVAL_TUNING.fileSearchTopK),
+      longContextBypassChars: clampInt(
+        parsed.longContextBypassChars,
+        30_000,
+        150_000,
+        DEFAULT_RETRIEVAL_TUNING.longContextBypassChars
+      ),
+      passageChunkSize,
+    };
+  } catch {
+    return { ...DEFAULT_RETRIEVAL_TUNING };
+  }
+}
+
+export function saveRetrievalTuningConfig(config: RetrievalTuningConfig): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.RETRIEVAL_TUNING, JSON.stringify(config));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function resetRetrievalTuningConfig(): RetrievalTuningConfig {
+  const fresh = { ...DEFAULT_RETRIEVAL_TUNING };
+  saveRetrievalTuningConfig(fresh);
+  return fresh;
 }
 
 export function maskApiKey(key: string): string {

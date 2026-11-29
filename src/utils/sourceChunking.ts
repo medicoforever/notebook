@@ -6,8 +6,8 @@ const MAX_PASSAGE_CHARS = 900;
  * Splits a long paragraph on sentence boundaries so every passage remains
  * accurately highlightable and scannable in the Source Viewer.
  */
-function splitLongBlock(block: string): string[] {
-  if (block.length <= MAX_PASSAGE_CHARS) {
+function splitLongBlock(block: string, maxPassageChars = MAX_PASSAGE_CHARS): string[] {
+  if (block.length <= maxPassageChars) {
     return [block];
   }
 
@@ -21,7 +21,7 @@ function splitLongBlock(block: string): string[] {
 
     if (!current) {
       current = sentence;
-    } else if (current.length + 1 + sentence.length <= MAX_PASSAGE_CHARS) {
+    } else if (current.length + 1 + sentence.length <= maxPassageChars) {
       current = `${current} ${sentence}`;
     } else {
       chunks.push(current);
@@ -39,7 +39,10 @@ function splitLongBlock(block: string): string[] {
 /**
  * Deterministically segments source text into numbered passages (P1, P2, ...).
  */
-export function segmentSourceText(rawText: string): SourcePassage[] {
+export function segmentSourceText(
+  rawText: string,
+  maxPassageChars = MAX_PASSAGE_CHARS
+): SourcePassage[] {
   const normalized = rawText.replace(/\r\n?/g, '\n').trim();
   if (!normalized) {
     return [];
@@ -52,7 +55,7 @@ export function segmentSourceText(rawText: string): SourcePassage[] {
 
   const flattened: string[] = [];
   for (const block of rawBlocks) {
-    flattened.push(...splitLongBlock(block));
+    flattened.push(...splitLongBlock(block, maxPassageChars));
   }
 
   return flattened.map((text, idx) => ({

@@ -11,7 +11,7 @@ import type { Source } from '../types/notebook';
 import { createSourceRecord } from '../data/seedNotebooks';
 import { validatePublicHttpUrl } from '../utils/urlValidation';
 import { extractPdfTextClient, fetchUrlContentClient } from '../services/geminiClient';
-import { getVisualPdfEnabled } from '../services/geminiKeyManager';
+import { getRetrievalTuningConfig, getVisualPdfEnabled } from '../services/geminiKeyManager';
 import { savePdfBlobToIDB } from '../utils/storage';
 
 type AddSourceTab = 'upload' | 'url' | 'text';
@@ -106,6 +106,7 @@ export function AddSourceModal({
             content: data.content || '',
             fileName: file.name,
             customInstructions: uploadInstructions,
+            maxPassageChars: getRetrievalTuningConfig().passageChunkSize,
           });
           if (getVisualPdfEnabled()) {
             await savePdfBlobToIDB(pdfRecord.id, arrayBuffer).catch(() => {});
@@ -123,6 +124,7 @@ export function AddSourceModal({
               content: rawText,
               fileName: file.name,
               customInstructions: uploadInstructions,
+              maxPassageChars: getRetrievalTuningConfig().passageChunkSize,
             })
           );
         } else {
@@ -166,6 +168,7 @@ export function AddSourceModal({
         content: data.content || '',
         url: data.url || check.url.toString(),
         customInstructions: urlInstructions,
+        maxPassageChars: getRetrievalTuningConfig().passageChunkSize,
       });
 
       onAddSources([source]);
@@ -197,6 +200,7 @@ export function AddSourceModal({
       type: 'text',
       content: cleanedBody,
       customInstructions: textInstructions,
+      maxPassageChars: getRetrievalTuningConfig().passageChunkSize,
     });
 
     onAddSources([source]);

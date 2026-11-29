@@ -9,9 +9,10 @@ export function createSourceRecord(params: {
   url?: string;
   fileName?: string;
   customInstructions?: string;
+  maxPassageChars?: number;
 }): Source {
   const cleaned = params.content.trim();
-  const passages = segmentSourceText(cleaned);
+  const passages = segmentSourceText(cleaned, params.maxPassageChars);
   return {
     id: params.id ?? `src-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     title: params.title.trim() || 'Untitled source',

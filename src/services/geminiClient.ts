@@ -13,9 +13,9 @@ import {
 import {
   getTotalSelectedChars,
   HybridSelectionResult,
-  LONG_CONTEXT_CHAR_BUDGET,
   preFilterLexicalCandidates,
   preFilterMultiFindingCandidates,
+  resolveAdaptiveRetrievalParams,
   selectGroundedPassages,
   selectMultiFindingPassages,
   verifyAndAlignCitations,
@@ -26,6 +26,7 @@ import {
   getAutoModelFallback,
   getFileSearchCitationsEnabled,
   getRetrievalEngine,
+  getRetrievalTuningConfig,
   getStoredApiKeys,
   getSelectedModel,
   getSelectedThinkingLevel,
@@ -949,7 +950,12 @@ export async function queryGroundedChatClient(params: {
 
   const primaryModel = overrideModel || getSelectedModel();
   const draftingMode = isStyleDraftingMode(customInstructions, question);
-  const ragCharBudget = draftingMode ? 24_000 : LONG_CONTEXT_CHAR_BUDGET;
+  const tuningConfig = getRetrievalTuningConfig();
+  const retrievalParams = resolveAdaptiveRetrievalParams({
+    query: question,
+    draftingMode,
+    config: tuningConfig,
+  });
   const retrievalEngine = getRetrievalEngine();
   const streamingEnabled = getStreamingEnabled() && typeof onStreamDelta === 'function';
   const fileSearchCitationsEnabled = getFileSearchCitationsEnabled();
@@ -1070,7 +1076,7 @@ export async function queryGroundedChatClient(params: {
   // Optional Gemini File Search API path (when user selects Gemini File Search Store & model supports it)
   if (
     retrievalEngine === 'file-search' &&
-    getTotalSelectedChars(selectedSources) > LONG_CONTEXT_CHAR_BUDGET &&
+    getTotalSelectedChars(selectedSources) > retrievalParams.longContextBypassChars &&
     !primaryModel.includes('robotics')
   ) {
     const storeInfo = await ensureFileSearchStoreForSources(selectedSources);
@@ -1098,7 +1104,14 @@ export async function queryGroundedChatClient(params: {
         {
           systemInstruction: { parts: [{ text: fsSystem }] },
           contents: [{ role: 'user', parts: [{ text: question }] }],
-          tools: [{ fileSearch: { fileSearchStoreNames: storeInfo.storeNames, topK: 12 } }],
+          tools: [
+            {
+              fileSearch: {
+                fileSearchStoreNames: storeInfo.storeNames,
+                topK: retrievalParams.fileSearchTopK,
+              },
+            },
+          ],
         },
         {},
         storeInfo.ownerKey,
@@ -1132,16 +1145,18 @@ export async function queryGroundedChatClient(params: {
   }
 
   // 2-Stage Adaptive Multi-Finding Hybrid RAG (Default — works across ALL rotated API keys & models):
-  // Under LONG_CONTEXT_CHAR_BUDGET: lossless full context
-  // Over LONG_CONTEXT_CHAR_BUDGET: Interleaved per-finding BM25 pre-filter -> parallel gemini-embedding-2 (IndexedDB cached) -> RRF + expansion
+  // Under longContextBypassChars: lossless full context
+  // Over longContextBypassChars: Interleaved per-finding BM25 pre-filter -> parallel gemini-embedding-2 (IndexedDB cached) -> RRF + expansion
   const totalSelectedChars = getTotalSelectedChars(selectedSources);
   let selection: HybridSelectionResult;
 
-  if (totalSelectedChars > LONG_CONTEXT_CHAR_BUDGET) {
+  if (totalSelectedChars > retrievalParams.longContextBypassChars) {
     const multiPre = preFilterMultiFindingCandidates({
       query: question,
       sources: selectedSources,
-      maxCandidates: 65,
+      maxCandidates: retrievalParams.maxCandidates,
+      maxSubQueries: retrievalParams.maxSubQueries,
+      perFindingLexicalCap: retrievalParams.perFindingLexicalCap,
     });
 
     if (multiPre.subQueries.length > 1) {
@@ -1170,7 +1185,10 @@ export async function queryGroundedChatClient(params: {
         sources: selectedSources,
         subQueryEmbeddings,
         passageEmbeddings,
-        charBudget: draftingMode ? 28_000 : ragCharBudget,
+        charBudget: retrievalParams.charBudget,
+        semanticWeight: retrievalParams.semanticWeight,
+        lexicalWeight: retrievalParams.lexicalWeight,
+        neighborWindow: retrievalParams.neighborWindow,
       });
     } else {
       let queryEmbedding: number[] | null = null;
@@ -1179,7 +1197,7 @@ export async function queryGroundedChatClient(params: {
         const { candidates, distilledQuery } = preFilterLexicalCandidates({
           query: question,
           sources: selectedSources,
-          maxCandidates: 65,
+          maxCandidates: retrievalParams.maxCandidates,
         });
         const textsToEmbed = [
           distilledQuery,
@@ -1200,14 +1218,17 @@ export async function queryGroundedChatClient(params: {
         sources: selectedSources,
         queryEmbedding,
         passageEmbeddings,
-        charBudget: ragCharBudget,
+        charBudget: retrievalParams.charBudget,
+        semanticWeight: retrievalParams.semanticWeight,
+        lexicalWeight: retrievalParams.lexicalWeight,
+        neighborWindow: retrievalParams.neighborWindow,
       });
     }
   } else {
     selection = selectGroundedPassages({
       query: question,
       sources: selectedSources,
-      charBudget: ragCharBudget,
+      charBudget: retrievalParams.longContextBypassChars,
     });
   }
 
