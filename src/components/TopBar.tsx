@@ -21,6 +21,7 @@ interface TopBarProps {
   onOpenConfigureChat: () => void;
   hasCustomInstructions: boolean;
   apiKeyCount: number;
+  proxyConfigured?: boolean;
   onOpenApiKeyModal: () => void;
   onModelChanged?: (modelId: string) => void;
 }
@@ -35,6 +36,7 @@ export function TopBar({
   onOpenConfigureChat,
   hasCustomInstructions,
   apiKeyCount,
+  proxyConfigured = false,
   onOpenApiKeyModal,
   onModelChanged,
 }: TopBarProps) {
@@ -231,7 +233,7 @@ export function TopBar({
       <div className="flex items-center gap-2 sm:gap-3 shrink-0">
         <ModelSelector onModelChanged={onModelChanged} />
 
-        {apiKeyCount === 0 ? (
+        {apiKeyCount === 0 && !proxyConfigured ? (
           <button
             type="button"
             onClick={onOpenApiKeyModal}
@@ -245,12 +247,30 @@ export function TopBar({
           <button
             type="button"
             onClick={onOpenApiKeyModal}
-            title={`${apiKeyCount} Gemini API key${apiKeyCount > 1 ? 's' : ''} configured. Click to manage or add keys.`}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 transition-colors shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+            title={
+              proxyConfigured && apiKeyCount === 0
+                ? 'Shared Archive Proxy connected via passcode.'
+                : `${apiKeyCount} Gemini API key${apiKeyCount > 1 ? 's' : ''} configured${
+                    proxyConfigured ? ' + Archive Proxy connected' : ''
+                  }. Click to manage.`
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] ${
+              proxyConfigured && apiKeyCount === 0
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
           >
-            <Key className="w-3.5 h-3.5 text-[#1A73E8] shrink-0" />
+            <Key
+              className={`w-3.5 h-3.5 shrink-0 ${
+                proxyConfigured && apiKeyCount === 0 ? 'text-emerald-600' : 'text-[#1A73E8]'
+              }`}
+            />
             <span>
-              {apiKeyCount} {apiKeyCount === 1 ? 'Key' : 'Keys'}
+              {apiKeyCount === 0 && proxyConfigured
+                ? 'Proxy Active'
+                : `${apiKeyCount} ${apiKeyCount === 1 ? 'Key' : 'Keys'}${
+                    proxyConfigured ? ' + Proxy' : ''
+                  }`}
             </span>
           </button>
         )}

@@ -125,6 +125,19 @@ const STORAGE_KEYS = {
   VISUAL_PDF_ENABLED: 'sourcenotebook_visual_pdf_enabled_v1',
   STREAMING_ENABLED: 'sourcenotebook_streaming_enabled_v1',
   RETRIEVAL_TUNING: 'sourcenotebook_retrieval_tuning_v1',
+  ARCHIVE_PROXY: 'sourcenotebook_archive_proxy_v1',
+};
+
+export interface ArchiveProxyConfig {
+  workerUrl: string;
+  passcode: string;
+  preferOwnKeyForSynthesis: boolean;
+}
+
+export const DEFAULT_ARCHIVE_PROXY: ArchiveProxyConfig = {
+  workerUrl: '',
+  passcode: '',
+  preferOwnKeyForSynthesis: true,
 };
 
 export const RETRIEVAL_SPECTRUM_PRESETS: Record<
@@ -554,6 +567,58 @@ export function resetRetrievalTuningConfig(): RetrievalTuningConfig {
   const fresh = { ...DEFAULT_RETRIEVAL_TUNING };
   saveRetrievalTuningConfig(fresh);
   return fresh;
+}
+
+export function getArchiveProxyConfig(): ArchiveProxyConfig {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.ARCHIVE_PROXY);
+    if (!raw) return { ...DEFAULT_ARCHIVE_PROXY };
+    const parsed = JSON.parse(raw) as Partial<ArchiveProxyConfig>;
+    return {
+      workerUrl: typeof parsed.workerUrl === 'string' ? parsed.workerUrl.trim().replace(/\/+$/, '') : '',
+      passcode: typeof parsed.passcode === 'string' ? parsed.passcode : '',
+      preferOwnKeyForSynthesis: parsed.preferOwnKeyForSynthesis !== false,
+    };
+  } catch {
+    return { ...DEFAULT_ARCHIVE_PROXY };
+  }
+}
+
+export function saveArchiveProxyConfig(config: ArchiveProxyConfig): void {
+  try {
+    const clean: ArchiveProxyConfig = {
+      workerUrl: config.workerUrl.trim().replace(/\/+$/, ''),
+      passcode: config.passcode.trim(),
+      preferOwnKeyForSynthesis: config.preferOwnKeyForSynthesis,
+    };
+    window.localStorage.setItem(STORAGE_KEYS.ARCHIVE_PROXY, JSON.stringify(clean));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearArchiveProxyConfig(): void {
+  saveArchiveProxyConfig({ ...DEFAULT_ARCHIVE_PROXY });
+}
+
+export function isArchiveProxyConfigured(): boolean {
+  const cfg = getArchiveProxyConfig();
+  return /^https?:\/\/.+/i.test(cfg.workerUrl) && cfg.passcode.length > 0;
+}
+
+export function hydrateProxyUrlFromLocation(): void {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const proxyParam = params.get('proxy')?.trim().replace(/\/+$/, '');
+    if (proxyParam && /^https?:\/\/.+/i.test(proxyParam)) {
+      const existing = getArchiveProxyConfig();
+      if (existing.workerUrl !== proxyParam) {
+        saveArchiveProxyConfig({ ...existing, workerUrl: proxyParam });
+      }
+    }
+  } catch {
+    // Ignore URL parse errors
+  }
 }
 
 export function maskApiKey(key: string): string {

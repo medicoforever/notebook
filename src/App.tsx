@@ -21,7 +21,11 @@ import {
   loadNotebookStateAsync,
   saveNotebookState,
 } from './utils/storage';
-import { getStoredApiKeys } from './services/geminiKeyManager';
+import {
+  getStoredApiKeys,
+  hydrateProxyUrlFromLocation,
+  isArchiveProxyConfigured,
+} from './services/geminiKeyManager';
 import {
   generateNotebookSummaryClient,
   generateSourceGuideClient,
@@ -41,6 +45,10 @@ export default function App() {
   const [isConfigureChatOpen, setIsConfigureChatOpen] = useState(false);
   const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
   const [apiKeyCount, setApiKeyCount] = useState(() => getStoredApiKeys().length);
+  const [proxyConfigured, setProxyConfigured] = useState(() => {
+    hydrateProxyUrlFromLocation();
+    return isArchiveProxyConfigured();
+  });
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [mobileView, setMobileView] = useState<'sources' | 'chat'>('chat');
   const [isSending, setIsSending] = useState(false);
@@ -441,6 +449,7 @@ export default function App() {
         onOpenConfigureChat={() => setIsConfigureChatOpen(true)}
         hasCustomInstructions={hasCustomInstructions}
         apiKeyCount={apiKeyCount}
+        proxyConfigured={proxyConfigured}
         onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
       />
 
@@ -532,6 +541,7 @@ export default function App() {
               void refreshNotebookSummary(activeNotebook.id, activeNotebook.sources)
             }
             apiKeyCount={apiKeyCount}
+            proxyConfigured={proxyConfigured}
             onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
           />
         </div>
@@ -553,7 +563,10 @@ export default function App() {
       <ApiKeyModal
         isOpen={isApiKeyModalOpen}
         onClose={() => setIsApiKeyModalOpen(false)}
-        onKeysChanged={() => setApiKeyCount(getStoredApiKeys().length)}
+        onKeysChanged={() => {
+          setApiKeyCount(getStoredApiKeys().length);
+          setProxyConfigured(isArchiveProxyConfigured());
+        }}
       />
     </div>
   );

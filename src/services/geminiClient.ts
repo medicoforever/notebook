@@ -31,6 +31,7 @@ import {
 import { findQuoteRange, segmentSourceText } from '../utils/sourceChunking';
 import {
   ApiKeyRecord,
+  getArchiveProxyConfig,
   getAutoModelFallback,
   getFileSearchCitationsEnabled,
   getRetrievalEngine,
@@ -40,6 +41,7 @@ import {
   getSelectedThinkingLevel,
   getStreamingEnabled,
   getStyleModeCitationsEnabled,
+  isArchiveProxyConfigured,
   maskApiKey,
   pickRandomKey,
   RAG_EMBEDDING_MODEL,
@@ -86,9 +88,56 @@ export interface GeminiApiError extends Error {
   details?: unknown;
 }
 
+const PROXY_KEY_SENTINEL = '__ARCHIVE_PROXY__';
+
+export async function verifyArchiveProxy(
+  workerUrl: string,
+  passcode: string
+): Promise<{
+  ok: boolean;
+  keyMasksLoaded?: number;
+  fullProxyEnabled?: boolean;
+  error?: string;
+}> {
+  const cleanUrl = workerUrl.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/.+/i.test(cleanUrl)) {
+    return { ok: false, error: 'Enter a valid http(s):// Cloudflare Worker URL.' };
+  }
+  if (!passcode.trim()) {
+    return { ok: false, error: 'Enter the Archive Proxy access passcode.' };
+  }
+  try {
+    const res = await fetch(`${cleanUrl}/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Archive-Passcode': passcode.trim(),
+      },
+      body: JSON.stringify({ passcode: passcode.trim() }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.ok) {
+      return {
+        ok: false,
+        error: json.error || json.message || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      keyMasksLoaded: Number(json.keyMasksLoaded) || 0,
+      fullProxyEnabled: Boolean(json.fullProxyEnabled),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to reach Worker URL.',
+    };
+  }
+}
+
 /**
  * Execute any Gemini API REST request with multi-key random rotation & automatic retry fallback.
- * Caps 503 UNAVAILABLE retries at max503Attempts so globally overloaded models fail over quickly.
+ * Falls back cleanly to the configured Shared Archive Proxy when no local API keys exist.
  */
 export async function executeWithKeyRotation<T>(
   requestFn: (key: string, keyRecord: ApiKeyRecord) => Promise<T>,
@@ -96,8 +145,16 @@ export async function executeWithKeyRotation<T>(
 ): Promise<T> {
   const allKeys = getStoredApiKeys();
   if (allKeys.length === 0) {
+    if (isArchiveProxyConfigured()) {
+      return await requestFn(PROXY_KEY_SENTINEL, {
+        id: 'proxy',
+        key: PROXY_KEY_SENTINEL,
+        status: 'active',
+        addedAt: Date.now(),
+      });
+    }
     const err = new Error(
-      'No Gemini API key found. Please click "Add Gemini Key" in the top bar to configure your key.'
+      'No Gemini API key found. Please click "Add Gemini Key" to add keys or configure the Shared Archive Proxy passcode.'
     ) as GeminiApiError;
     err.status = 401;
     throw err;
@@ -179,15 +236,21 @@ async function callGeminiGenerate(
   model: string,
   body: Record<string, unknown>
 ): Promise<any> {
-  const url = `${GEMINI_API_BASE}/models/${model}:generateContent?key=${apiKey}`;
+  const isProxy = apiKey === PROXY_KEY_SENTINEL;
+  const proxyCfg = isProxy ? getArchiveProxyConfig() : null;
+  const url = isProxy
+    ? `${proxyCfg!.workerUrl}/generate`
+    : `${GEMINI_API_BASE}/models/${model}:generateContent?key=${apiKey}`;
 
   const res = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Goog-Api-Client': 'sourcenotebook-web/1.0',
+      ...(isProxy
+        ? { 'X-Archive-Passcode': proxyCfg!.passcode }
+        : { 'X-Goog-Api-Client': 'sourcenotebook-web/1.0' }),
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify(isProxy ? { model, stream: false, payload: body } : body),
   });
 
   const json = await res.json();
@@ -330,15 +393,21 @@ async function callGeminiStream(
   body: Record<string, unknown>,
   onTextDelta?: (accumulatedRawText: string) => void
 ): Promise<any> {
-  const url = `${GEMINI_API_BASE}/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
+  const isProxy = apiKey === PROXY_KEY_SENTINEL;
+  const proxyCfg = isProxy ? getArchiveProxyConfig() : null;
+  const url = isProxy
+    ? `${proxyCfg!.workerUrl}/generate`
+    : `${GEMINI_API_BASE}/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
 
   const res = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Goog-Api-Client': 'sourcenotebook-web/1.0',
+      ...(isProxy
+        ? { 'X-Archive-Passcode': proxyCfg!.passcode }
+        : { 'X-Goog-Api-Client': 'sourcenotebook-web/1.0' }),
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify(isProxy ? { model, stream: true, payload: body } : body),
   });
 
   if (!res.ok) {
@@ -699,6 +768,10 @@ export async function embedTextsWithCacheClient(
     }
 
     const activePool = getStoredApiKeys().filter((k) => k.status !== 'invalid');
+    if (activePool.length === 0) {
+      // Proxy-only mode without local API keys: skip remote embeddings and use fast lexical RRF cleanly
+      return results;
+    }
     const newIdbEntries: Array<{ hash: string; vector: number[] }> = [];
 
     await Promise.all(
@@ -1091,13 +1164,17 @@ export async function queryGroundedChatClient(params: {
     throw lastErr;
   };
 
-  // Built-in Archive.db Sharded File Search Path
+  // Built-in Archive.db Sharded File Search Path (Local Key Match + Shared Cloudflare Proxy Fallback)
   let archiveVirtualSources: Source[] = [];
+  let synthesisForcedKey: string | undefined;
+
   if (archiveEnabled && archiveMode) {
     const allStoredKeys = getStoredApiKeys();
     const usableKeys = allStoredKeys.filter((k) => k.status !== 'invalid');
     const keyPool = usableKeys.length > 0 ? usableKeys : allStoredKeys;
     const keyByMask = new Map(keyPool.map((k) => [maskApiKey(k.key), k.key]));
+    const proxyCfg = getArchiveProxyConfig();
+    const proxyReady = isArchiveProxyConfigured();
 
     const distilled = extractRetrievalQuery(question);
     const rankedStores = selectArchiveStoresForQuery(
@@ -1106,36 +1183,49 @@ export async function queryGroundedChatClient(params: {
       3
     );
 
-    const matchedPairs: Array<{ store: ArchiveShardStore; ownerKey: string }> = [];
+    const matchedLocalPairs: Array<{ store: ArchiveShardStore; ownerKey: string }> = [];
+    const proxyStoresNeeded: ArchiveShardStore[] = [];
+
     for (const st of rankedStores) {
       const ownerKey = keyByMask.get(st.keyMask);
-      if (ownerKey) matchedPairs.push({ store: st, ownerKey });
+      if (ownerKey) {
+        matchedLocalPairs.push({ store: st, ownerKey });
+      } else if (proxyReady) {
+        proxyStoresNeeded.push(st);
+      }
     }
-    if (matchedPairs.length === 0) {
+
+    if (matchedLocalPairs.length === 0 && proxyStoresNeeded.length === 0) {
       for (const st of ARCHIVE_SHARD_STORES) {
         const ownerKey = keyByMask.get(st.keyMask);
         if (ownerKey) {
-          matchedPairs.push({ store: st, ownerKey });
-          if (matchedPairs.length >= 2) break;
+          matchedLocalPairs.push({ store: st, ownerKey });
+          if (matchedLocalPairs.length >= 2) break;
         }
       }
     }
 
-    if (matchedPairs.length === 0) {
+    if (matchedLocalPairs.length === 0 && proxyStoresNeeded.length === 0) {
       const neededMasks = rankedStores.map((s) => `${s.keyMask} (${s.modality})`).join(', ');
       throw new Error(
-        `No matching API key found for the built-in archive.db File Search stores (${neededMasks}). Add your Gemini API key(s) in "Add Gemini Key" or upload local sources.`
+        `No matching API key or Shared Proxy found for archive.db File Search stores (${neededMasks}). Open "Add Gemini Key" to add your key(s) or enter the Shared Archive Proxy URL + Passcode.`
       );
     }
 
+    // Determine synthesis routing: prefer user's own local key(s) if configured & preferred
+    if (proxyReady && (keyPool.length === 0 || !proxyCfg.preferOwnKeyForSynthesis)) {
+      synthesisForcedKey = PROXY_KEY_SENTINEL;
+    }
+
     const canDirectSingleStoreFs =
-      matchedPairs.length === 1 &&
+      matchedLocalPairs.length === 1 &&
+      proxyStoresNeeded.length === 0 &&
       selectedSources.length === 0 &&
       (FILE_SEARCH_FALLBACK_MODELS.includes(primaryModel) ||
         primaryModel === 'gemini-2.5-flash');
 
     if (canDirectSingleStoreFs) {
-      const target = matchedPairs[0];
+      const target = matchedLocalPairs[0];
       const lengthInstruction =
         customInstructions.responseLength === 'longer'
           ? 'Provide a thorough, complete response.'
@@ -1221,7 +1311,8 @@ export async function queryGroundedChatClient(params: {
       };
     }
 
-    // 2-Step Multi-Store Retrieval -> Synthesize with User's Exact Selected Model (Gemini 4 Hydrogen, 3.8 Flash, Robotics ER 2, etc.)
+    // 2-Step Retrieval (direct local pairs + Shared Cloudflare Proxy pairs in parallel)
+    // -> Synthesize with User's Exact Selected Model & Thinking Level
     const decomposed = decomposeClinicalFindings(question, retrievalParams.maxSubQueries);
     const fsRetrievalQuery = [
       'Retrieve representative verbatim sample radiology reports, section layouts, and clinical phrasings matching these findings:',
@@ -1234,8 +1325,8 @@ export async function queryGroundedChatClient(params: {
       'gemini-2.5-flash',
     ];
 
-    const pairResults = await Promise.all(
-      matchedPairs.map(async ({ store, ownerKey }) => {
+    const localRetrievePromise = Promise.all(
+      matchedLocalPairs.map(async ({ store, ownerKey }) => {
         for (const rModel of fsRetrieverModels) {
           try {
             const body: Record<string, unknown> = {
@@ -1262,30 +1353,88 @@ export async function queryGroundedChatClient(params: {
             const combined = chunkTexts.length > 0 ? chunkTexts.join('\n\n') : summaryTxt;
             if (!combined.trim()) continue;
             const passages = segmentSourceText(combined);
-            const src: Source = {
+            return {
               id: store.id,
               title: `Archive · ${store.region}`,
-              type: 'text',
+              type: 'text' as const,
               content: combined,
               passages,
               customInstructions: '',
               selected: true,
               wordCount: combined.split(/\s+/).length,
               addedAt: new Date().toISOString(),
-            };
-            return src;
+            } satisfies Source;
           } catch {
-            // Try next retriever model for this store
+            // Try next retriever model
           }
         }
         return null;
       })
     );
 
-    archiveVirtualSources = pairResults.filter((s): s is Source => s !== null);
+    const proxyRetrievePromise: Promise<Array<Source | null>> =
+      proxyStoresNeeded.length > 0 && proxyReady
+        ? (async () => {
+            const storeById = new Map(proxyStoresNeeded.map((s) => [s.id, s]));
+            const res = await fetch(`${proxyCfg.workerUrl}/archive-retrieve`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Archive-Passcode': proxyCfg.passcode,
+              },
+              body: JSON.stringify({
+                requests: proxyStoresNeeded.map((st) => ({
+                  storeId: st.id,
+                  keyMask: st.keyMask,
+                  storeName: st.storeName,
+                  query: fsRetrievalQuery,
+                  topK: retrievalParams.fileSearchTopK,
+                })),
+              }),
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              throw new Error(
+                json.error?.message ||
+                  `Shared Archive Proxy error (HTTP ${res.status}). Check Worker URL and passcode.`
+              );
+            }
+            const items: any[] = Array.isArray(json.results) ? json.results : [];
+            return items
+              .map((item): Source | null => {
+                const st = storeById.get(item.storeId);
+                if (!st) return null;
+                const chunks: string[] = Array.isArray(item.chunks) ? item.chunks : [];
+                const combined =
+                  chunks.length > 0 ? chunks.join('\n\n') : String(item.summaryText || '');
+                if (!combined.trim()) return null;
+                return {
+                  id: st.id,
+                  title: `Archive · ${st.region}`,
+                  type: 'text',
+                  content: combined,
+                  passages: segmentSourceText(combined),
+                  customInstructions: '',
+                  selected: true,
+                  wordCount: combined.split(/\s+/).length,
+                  addedAt: new Date().toISOString(),
+                };
+              })
+              .filter((x): x is Source => x !== null);
+          })()
+        : Promise.resolve([] as Source[]);
+
+    const [localSources, proxySources] = await Promise.all([
+      localRetrievePromise,
+      proxyRetrievePromise,
+    ]);
+
+    archiveVirtualSources = [...localSources, ...proxySources].filter(
+      (s): s is Source => s !== null
+    );
     if (archiveVirtualSources.length === 0 && selectedSources.length === 0) {
       throw new Error(
-        'Could not retrieve matching reports from the archive.db File Search stores. Check your API keys or upload local sources.'
+        'Could not retrieve matching reports from the archive.db File Search stores. Check your API keys/Proxy passcode or upload local sources.'
       );
     }
   }
@@ -1544,7 +1693,7 @@ export async function queryGroundedChatClient(params: {
             required: ['answer', 'insufficientContext', 'citations'],
           },
         },
-        undefined,
+        synthesisForcedKey,
         false,
         true
       );
@@ -1586,7 +1735,8 @@ export async function queryGroundedChatClient(params: {
         systemInstruction: { parts: [{ text: systemInstructionText }] },
         contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
       },
-      {}
+      {},
+      synthesisForcedKey
     );
 
     const answerText = extractResponseText(responseJson);
@@ -1680,7 +1830,7 @@ export async function queryGroundedChatClient(params: {
         required: ['answer', 'insufficientContext', 'citations'],
       },
     },
-    undefined,
+    synthesisForcedKey,
     false,
     true
   );

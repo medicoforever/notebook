@@ -2,7 +2,10 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  Cloud,
   ExternalLink,
+  Eye,
+  EyeOff,
   Key,
   Plus,
   RefreshCw,
@@ -14,13 +17,17 @@ import {
 import {
   addApiKeys,
   ApiKeyRecord,
+  clearArchiveProxyConfig,
+  getArchiveProxyConfig,
   getStoredApiKeys,
+  isArchiveProxyConfigured,
   maskApiKey,
   removeApiKey,
   resetAllKeyStatuses,
+  saveArchiveProxyConfig,
   updateApiKeyStatus,
 } from '../services/geminiKeyManager';
-import { testApiKey } from '../services/geminiClient';
+import { testApiKey, verifyArchiveProxy } from '../services/geminiClient';
 
 interface ApiKeyModalProps {
   isOpen: boolean;
@@ -33,6 +40,12 @@ export function ApiKeyModal({ isOpen, onClose, onKeysChanged }: ApiKeyModalProps
   const [inputText, setInputText] = useState('');
   const [testingId, setTestingId] = useState<string | null>(null);
   const [isTestingAll, setIsTestingAll] = useState(false);
+  const [proxyUrl, setProxyUrl] = useState('');
+  const [proxyPasscode, setProxyPasscode] = useState('');
+  const [preferOwnKey, setPreferOwnKey] = useState(true);
+  const [showPasscode, setShowPasscode] = useState(false);
+  const [isTestingProxy, setIsTestingProxy] = useState(false);
+  const [proxyConnected, setProxyConnected] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null
   );
@@ -40,6 +53,11 @@ export function ApiKeyModal({ isOpen, onClose, onKeysChanged }: ApiKeyModalProps
   useEffect(() => {
     if (isOpen) {
       setKeys(getStoredApiKeys());
+      const p = getArchiveProxyConfig();
+      setProxyUrl(p.workerUrl);
+      setProxyPasscode(p.passcode);
+      setPreferOwnKey(p.preferOwnKeyForSynthesis);
+      setProxyConnected(isArchiveProxyConfigured());
       setFeedback(null);
       setInputText('');
     }
@@ -136,6 +154,49 @@ export function ApiKeyModal({ isOpen, onClose, onKeysChanged }: ApiKeyModalProps
     onKeysChanged?.();
   };
 
+  const handleSaveAndVerifyProxy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setIsTestingProxy(true);
+
+    const check = await verifyArchiveProxy(proxyUrl, proxyPasscode);
+    setIsTestingProxy(false);
+
+    if (!check.ok) {
+      setProxyConnected(false);
+      setFeedback({
+        type: 'error',
+        message: `Archive Proxy check failed: ${check.error}`,
+      });
+      return;
+    }
+
+    saveArchiveProxyConfig({
+      workerUrl: proxyUrl,
+      passcode: proxyPasscode,
+      preferOwnKeyForSynthesis: preferOwnKey,
+    });
+    setProxyConnected(true);
+    setFeedback({
+      type: 'success',
+      message: `Connected to Shared Archive Proxy (${check.keyMasksLoaded ?? 0} keys active · ${
+        check.fullProxyEnabled
+          ? 'Passcode-only + Hybrid Own-Key enabled'
+          : 'Hybrid Own-Key retrieval mode'
+      }).`,
+    });
+    onKeysChanged?.();
+  };
+
+  const handleDisconnectProxy = () => {
+    clearArchiveProxyConfig();
+    setProxyUrl('');
+    setProxyPasscode('');
+    setProxyConnected(false);
+    setFeedback({ type: 'success', message: 'Shared Archive Proxy disconnected.' });
+    onKeysChanged?.();
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
@@ -157,10 +218,10 @@ export function ApiKeyModal({ isOpen, onClose, onKeysChanged }: ApiKeyModalProps
             </div>
             <div>
               <h2 id="api-key-modal-title" className="text-base font-semibold text-slate-900">
-                Gemini API Keys & Multi-Key Rotation
+                Gemini API Keys &amp; Shared Archive Proxy
               </h2>
               <p className="text-xs text-slate-500">
-                Add one or multiple keys. Requests automatically rotate at random with fallback.
+                Connect via Shared Proxy passcode or add personal Gemini API keys with random rotation.
               </p>
             </div>
           </div>
@@ -192,6 +253,112 @@ export function ApiKeyModal({ isOpen, onClose, onKeysChanged }: ApiKeyModalProps
               <span>{feedback.message}</span>
             </div>
           )}
+
+          {/* Shared Cloudflare Archive Proxy */}
+          <form
+            onSubmit={handleSaveAndVerifyProxy}
+            className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4 text-[#1A73E8] shrink-0" />
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    Shared archive.db Proxy (Cloudflare Worker + Passcode)
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Lets colleagues query all 9 archive.db stores using just a passcode — zero key exposure.
+                  </p>
+                </div>
+              </div>
+              {proxyConnected && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
+                  Connected ✓
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label htmlFor="archive-proxy-url" className="block text-[11px] font-medium text-slate-700 mb-1">
+                  Worker URL
+                </label>
+                <input
+                  id="archive-proxy-url"
+                  type="url"
+                  value={proxyUrl}
+                  onChange={(e) => setProxyUrl(e.target.value)}
+                  placeholder="https://sourcenotebook-archive-proxy.xxx.workers.dev"
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#1A73E8]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="archive-proxy-passcode" className="block text-[11px] font-medium text-slate-700 mb-1">
+                  Access Passcode
+                </label>
+                <div className="relative">
+                  <input
+                    id="archive-proxy-passcode"
+                    type={showPasscode ? 'text' : 'password'}
+                    value={proxyPasscode}
+                    onChange={(e) => setProxyPasscode(e.target.value)}
+                    placeholder="Enter shared passcode..."
+                    className="w-full text-xs px-2.5 py-1.5 pr-8 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#1A73E8]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPasscode((v) => !v)}
+                    aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    {showPasscode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={preferOwnKey}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setPreferOwnKey(next);
+                    if (proxyConnected) {
+                      saveArchiveProxyConfig({
+                        workerUrl: proxyUrl,
+                        passcode: proxyPasscode,
+                        preferOwnKeyForSynthesis: next,
+                      });
+                    }
+                  }}
+                  className="rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8]"
+                />
+                <span>Use my own Gemini key below for final synthesis when added (hybrid mode)</span>
+              </label>
+
+              <div className="flex items-center gap-2">
+                {(proxyUrl || proxyConnected) && (
+                  <button
+                    type="button"
+                    onClick={handleDisconnectProxy}
+                    className="px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:text-red-600 hover:bg-red-50 rounded-md transition-colors"
+                  >
+                    Disconnect
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={isTestingProxy}
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-[#1A73E8] hover:bg-[#1557B0] rounded-lg transition-colors disabled:opacity-50"
+                >
+                  {isTestingProxy ? 'Connecting...' : 'Verify & Connect Proxy'}
+                </button>
+              </div>
+            </div>
+          </form>
 
           {/* Add keys form */}
           <form onSubmit={handleAddKeys} className="space-y-3">
