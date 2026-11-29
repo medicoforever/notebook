@@ -60,13 +60,242 @@ const STOP_WORDS = new Set([
 ]);
 
 export function extractRetrievalQuery(rawQuery: string): string {
-  const braceMatches = [...rawQuery.matchAll(/\{([^}]{3,300})\}/g)]
+  const braceMatches = [...rawQuery.matchAll(/\{([^}]{3,4000})\}/g)]
     .map((m) => m[1].trim())
     .filter(Boolean);
   if (braceMatches.length > 0) {
     return braceMatches.join(' ');
   }
-  return rawQuery.slice(0, 400);
+  return rawQuery.slice(0, 2000);
+}
+
+/**
+ * Splits a complex multi-pathology query into atomic clinical finding sub-queries
+ * so every distinct pathology gets equal retrieval coverage rather than being averaged out.
+ */
+export function decomposeClinicalFindings(rawQuery: string): string[] {
+  const distilled = extractRetrievalQuery(rawQuery);
+  const lines = distilled
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(
+      (l) =>
+        l.length >= 12 &&
+        !/^(MRI SCAN OF|Technique:|Clinical profile\s*[-:]|MRI right|MRI left)/i.test(l)
+    );
+
+  if (lines.length >= 3) {
+    return lines.slice(0, 14);
+  }
+
+  // Also split long single-paragraph queries on sentence boundaries if > 240 chars
+  if (distilled.length > 240) {
+    const sentences = distilled
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 12);
+    if (sentences.length >= 3) {
+      return sentences.slice(0, 14);
+    }
+  }
+
+  return [distilled];
+}
+
+export interface MultiFindingPreFilterResult {
+  subQueries: string[];
+  candidates: LexicalCandidate[];
+  totalPassages: number;
+  flattened: Array<Omit<LexicalCandidate, 'lexicalScore'>>;
+  idfMap: Map<string, number>;
+}
+
+/**
+ * Stage-1 Interleaved Multi-Finding Lexical Pre-Filter:
+ * Collects top lexical passages per atomic sub-query in round-robin order so late/rare findings
+ * (e.g. calcific tendinopathy, Perthes lesion, diaphysis marrow signal) are never starved.
+ */
+export function preFilterMultiFindingCandidates(params: {
+  query: string;
+  sources: Source[];
+  maxCandidates?: number;
+}): MultiFindingPreFilterResult {
+  const maxCandidates = params.maxCandidates ?? 65;
+  const subQueries = decomposeClinicalFindings(params.query);
+  const selectedSources = params.sources.filter((s) => s.selected);
+
+  const flattened: Array<Omit<LexicalCandidate, 'lexicalScore'>> = [];
+  selectedSources.forEach((src, sourceIndex) => {
+    src.passages.forEach((passage, passageIndex) => {
+      flattened.push({
+        key: `${src.id}::${passage.id}`,
+        sourceId: src.id,
+        sourceTitle: src.title,
+        sourceIndex,
+        passageIndex,
+        passage,
+      });
+    });
+  });
+
+  const docFreq = new Map<string, number>();
+  for (const item of flattened) {
+    const uniqueToks = new Set(tokenizeForSearch(item.passage.text));
+    for (const tok of uniqueToks) {
+      docFreq.set(tok, (docFreq.get(tok) ?? 0) + 1);
+    }
+  }
+  const totalDocs = flattened.length || 1;
+  const idfMap = new Map<string, number>();
+  for (const [tok, df] of docFreq.entries()) {
+    idfMap.set(tok, Math.log((totalDocs + 1) / (df + 0.5)) + 1);
+  }
+
+  if (flattened.length <= maxCandidates) {
+    return {
+      subQueries,
+      candidates: flattened.map((item) => ({ ...item, lexicalScore: 1 })),
+      totalPassages: flattened.length,
+      flattened,
+      idfMap,
+    };
+  }
+
+  const perSubLexRanked = subQueries.map((sq) => {
+    const qToks = tokenizeForSearch(sq);
+    return flattened
+      .map((item) => ({
+        ...item,
+        lexicalScore: computeLexicalScore(qToks, item.passage.text, idfMap),
+      }))
+      .filter((x) => x.lexicalScore > 0)
+      .sort((a, b) => b.lexicalScore - a.lexicalScore)
+      .slice(0, 10);
+  });
+
+  const seenKeys = new Set<string>();
+  const interleaved: LexicalCandidate[] = [];
+  for (let rank = 0; rank < 10 && interleaved.length < maxCandidates; rank++) {
+    for (
+      let sqIdx = 0;
+      sqIdx < perSubLexRanked.length && interleaved.length < maxCandidates;
+      sqIdx++
+    ) {
+      const hit = perSubLexRanked[sqIdx][rank];
+      if (hit && !seenKeys.has(hit.key)) {
+        seenKeys.add(hit.key);
+        interleaved.push(hit);
+      }
+    }
+  }
+
+  return {
+    subQueries,
+    candidates: interleaved,
+    totalPassages: flattened.length,
+    flattened,
+    idfMap,
+  };
+}
+
+/**
+ * Stage-3 Multi-Finding RRF Selection:
+ * Guarantees top-1 hit per sub-query first, then expands +/-1 neighbors and rank-1 hits.
+ */
+export function selectMultiFindingPassages(params: {
+  preFilter: MultiFindingPreFilterResult;
+  sources: Source[];
+  subQueryEmbeddings: Array<number[] | null>;
+  passageEmbeddings: Map<string, number[]>;
+  charBudget?: number;
+}): HybridSelectionResult {
+  const charBudget = params.charBudget ?? LONG_CONTEXT_CHAR_BUDGET;
+  const selectedSources = params.sources.filter((s) => s.selected);
+  const { subQueries, candidates, totalPassages, idfMap } = params.preFilter;
+
+  if (candidates.length === 0 || totalPassages === 0) {
+    return {
+      mode: 'hybrid-rag',
+      filteredSources: selectedSources,
+      passagesUsed: 0,
+      totalPassages,
+    };
+  }
+
+  const perSubQueryRanked = subQueries.map((sq, sqIdx) => {
+    const qToks = tokenizeForSearch(sq);
+    const qVec = params.subQueryEmbeddings[sqIdx];
+    const scored = candidates.map((cand) => {
+      const lex = computeLexicalScore(qToks, cand.passage.text, idfMap);
+      const pVec = params.passageEmbeddings.get(cand.key);
+      const sem = qVec && pVec ? cosineSimilarity(qVec, pVec) : 0;
+      return { cand, lex, sem };
+    });
+
+    const byLex = [...scored].sort((a, b) => b.lex - a.lex);
+    const bySem = [...scored].sort((a, b) => b.sem - a.sem);
+    const lRank = new Map(byLex.map((x, i) => [x.cand.key, i + 1]));
+    const sRank = new Map(bySem.map((x, i) => [x.cand.key, i + 1]));
+
+    return scored
+      .map((x) => ({
+        cand: x.cand,
+        rrf:
+          (x.sem > 0 ? 1.35 / (60 + (sRank.get(x.cand.key) ?? 99)) : 0) +
+          (x.lex > 0 ? 1.2 / (60 + (lRank.get(x.cand.key) ?? 99)) : 0),
+      }))
+      .sort((a, b) => b.rrf - a.rrf);
+  });
+
+  const chosenKeys = new Set<string>();
+  let usedChars = 0;
+
+  const tryAdd = (sourceIdx: number, passageIdx: number): boolean => {
+    const src = selectedSources[sourceIdx];
+    const p = src?.passages[passageIdx];
+    if (!src || !p) return false;
+    const key = `${src.id}::${p.id}`;
+    if (chosenKeys.has(key)) return true;
+    if (usedChars + p.text.length > charBudget && chosenKeys.size > 0) {
+      return false;
+    }
+    chosenKeys.add(key);
+    usedChars += p.text.length;
+    return true;
+  };
+
+  // Pass 1: Guarantee rank-0 match for EVERY sub-query first
+  for (let sqIdx = 0; sqIdx < perSubQueryRanked.length; sqIdx++) {
+    const pick = perSubQueryRanked[sqIdx][0];
+    if (pick) tryAdd(pick.cand.sourceIndex, pick.cand.passageIndex);
+  }
+
+  // Pass 2: Expand +/-1 neighbors around rank-0 hits + add rank-1 hits
+  for (let sqIdx = 0; sqIdx < perSubQueryRanked.length; sqIdx++) {
+    const pick0 = perSubQueryRanked[sqIdx][0];
+    if (pick0) {
+      tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex - 1);
+      tryAdd(pick0.cand.sourceIndex, pick0.cand.passageIndex + 1);
+    }
+    const pick1 = perSubQueryRanked[sqIdx][1];
+    if (pick1) {
+      tryAdd(pick1.cand.sourceIndex, pick1.cand.passageIndex);
+    }
+  }
+
+  const filteredSources: Source[] = selectedSources
+    .map((src) => ({
+      ...src,
+      passages: src.passages.filter((p) => chosenKeys.has(`${src.id}::${p.id}`)),
+    }))
+    .filter((src) => src.passages.length > 0);
+
+  return {
+    mode: 'hybrid-rag',
+    filteredSources,
+    passagesUsed: chosenKeys.size,
+    totalPassages,
+  };
 }
 
 export interface LexicalCandidate {

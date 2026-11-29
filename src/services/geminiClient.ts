@@ -12,9 +12,12 @@ import {
 } from '../utils/promptBuilder';
 import {
   getTotalSelectedChars,
+  HybridSelectionResult,
   LONG_CONTEXT_CHAR_BUDGET,
   preFilterLexicalCandidates,
+  preFilterMultiFindingCandidates,
   selectGroundedPassages,
+  selectMultiFindingPassages,
   verifyAndAlignCitations,
 } from '../utils/hybridRag';
 import {
@@ -244,7 +247,7 @@ export async function embedTextsWithCacheClient(
       return results;
     }
 
-    const BATCH_SIZE = 45;
+    const BATCH_SIZE = 20;
     const batches: Array<{ indices: number[]; texts: string[]; hashes: string[] }> = [];
     for (let start = 0; start < stillMissingIndices.length; start += BATCH_SIZE) {
       const sliceIndices = stillMissingIndices.slice(start, start + BATCH_SIZE);
@@ -636,41 +639,85 @@ export async function queryGroundedChatClient(params: {
     }
   }
 
-  // 2-Stage Adaptive Hybrid RAG (Default — works across ALL rotated API keys & models):
+  // 2-Stage Adaptive Multi-Finding Hybrid RAG (Default — works across ALL rotated API keys & models):
   // Under LONG_CONTEXT_CHAR_BUDGET: lossless full context
-  // Over LONG_CONTEXT_CHAR_BUDGET: Stage-1 BM25 pre-filter -> Stage-2 parallel gemini-embedding-2 (with IndexedDB cache) -> RRF + expansion
-  let queryEmbedding: number[] | null = null;
-  const passageEmbeddings = new Map<string, number[]>();
+  // Over LONG_CONTEXT_CHAR_BUDGET: Interleaved per-finding BM25 pre-filter -> parallel gemini-embedding-2 (IndexedDB cached) -> RRF + expansion
+  const totalSelectedChars = getTotalSelectedChars(selectedSources);
+  let selection: HybridSelectionResult;
 
-  if (getTotalSelectedChars(selectedSources) > LONG_CONTEXT_CHAR_BUDGET) {
-    try {
-      const { candidates, distilledQuery } = preFilterLexicalCandidates({
+  if (totalSelectedChars > LONG_CONTEXT_CHAR_BUDGET) {
+    const multiPre = preFilterMultiFindingCandidates({
+      query: question,
+      sources: selectedSources,
+      maxCandidates: 65,
+    });
+
+    if (multiPre.subQueries.length > 1) {
+      let subQueryEmbeddings: Array<number[] | null> = new Array(
+        multiPre.subQueries.length
+      ).fill(null);
+      const passageEmbeddings = new Map<string, number[]>();
+
+      try {
+        const textsToEmbed = [
+          ...multiPre.subQueries,
+          ...multiPre.candidates.map((c) => `${c.sourceTitle}\n${c.passage.text}`),
+        ];
+        const allVectors = await embedTextsWithCacheClient(textsToEmbed);
+        subQueryEmbeddings = allVectors.slice(0, multiPre.subQueries.length);
+        for (let i = 0; i < multiPre.candidates.length; i++) {
+          const vec = allVectors[multiPre.subQueries.length + i];
+          if (vec) passageEmbeddings.set(multiPre.candidates[i].key, vec);
+        }
+      } catch {
+        // Graceful fallback to multi-finding lexical RRF
+      }
+
+      selection = selectMultiFindingPassages({
+        preFilter: multiPre,
+        sources: selectedSources,
+        subQueryEmbeddings,
+        passageEmbeddings,
+        charBudget: draftingMode ? 28_000 : ragCharBudget,
+      });
+    } else {
+      let queryEmbedding: number[] | null = null;
+      const passageEmbeddings = new Map<string, number[]>();
+      try {
+        const { candidates, distilledQuery } = preFilterLexicalCandidates({
+          query: question,
+          sources: selectedSources,
+          maxCandidates: 65,
+        });
+        const textsToEmbed = [
+          distilledQuery,
+          ...candidates.map((c) => `${c.sourceTitle}\n${c.passage.text}`),
+        ];
+        const allVectors = await embedTextsWithCacheClient(textsToEmbed);
+        queryEmbedding = allVectors[0];
+        for (let i = 0; i < candidates.length; i++) {
+          const vec = allVectors[i + 1];
+          if (vec) passageEmbeddings.set(candidates[i].key, vec);
+        }
+      } catch {
+        // Graceful fallback to lexical RRF
+      }
+
+      selection = selectGroundedPassages({
         query: question,
         sources: selectedSources,
-        maxCandidates: draftingMode ? 75 : 100,
+        queryEmbedding,
+        passageEmbeddings,
+        charBudget: ragCharBudget,
       });
-      const textsToEmbed = [
-        distilledQuery,
-        ...candidates.map((c) => `${c.sourceTitle}\n${c.passage.text}`),
-      ];
-      const allVectors = await embedTextsWithCacheClient(textsToEmbed);
-      queryEmbedding = allVectors[0];
-      for (let i = 0; i < candidates.length; i++) {
-        const vec = allVectors[i + 1];
-        if (vec) passageEmbeddings.set(candidates[i].key, vec);
-      }
-    } catch {
-      // Graceful fallback to lexical RRF
     }
+  } else {
+    selection = selectGroundedPassages({
+      query: question,
+      sources: selectedSources,
+      charBudget: ragCharBudget,
+    });
   }
-
-  const selection = selectGroundedPassages({
-    query: question,
-    sources: selectedSources,
-    queryEmbedding,
-    passageEmbeddings,
-    charBudget: ragCharBudget,
-  });
 
   const sourceContextBlock = buildSourceContextBlock(selection.filteredSources);
   const historyText =
@@ -697,10 +744,11 @@ export async function queryGroundedChatClient(params: {
       '',
       'REFERENCE DOCUMENT & STYLE RULES:',
       '1. Use the SELECTED SOURCES below as your template database for report structure, section labels, medical terminology, lexicon, and phrasing.',
-      '2. Do NOT copy patient dates, patient IDs, ages/genders, or doctor names/signatures from the sample reports.',
-      '3. Do NOT add artificial markdown headings (#, ##), bold labels (**...**), or [1]/[2] citation brackets inside a drafted report unless present in the uploaded sample reports or explicitly requested.',
-      '4. If the user explicitly asks for an additional section (e.g., "Attending Feedback & Teaching Points"), include it cleanly after the main output.',
-      `5. ${lengthInstruction}`,
+      '2. Preserve EVERY finding, measurement, quadrant, and clinical profile detail provided by the user while refining resident wording/typos into expert consultant phrasing.',
+      '3. Do NOT copy patient dates, patient IDs, ages/genders, or doctor names/signatures from the sample reports.',
+      '4. Do NOT add artificial markdown headings (#, ##), bold labels (**...**), or [1]/[2] citation brackets inside a drafted report unless present in the uploaded sample reports or explicitly requested.',
+      '5. If the user explicitly asks for an additional section (e.g., "Attending Feedback & Teaching Points"), include it cleanly after the main output.',
+      `6. ${lengthInstruction}`,
     ].join('\n');
 
     const userPrompt = [
