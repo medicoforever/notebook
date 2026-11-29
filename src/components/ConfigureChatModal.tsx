@@ -1,14 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, Check, Sparkles, X } from 'lucide-react';
-import type {
-  CustomInstructionsConfig,
-  GoalPreset,
-  ResponseLength,
-} from '../types/notebook';
-import {
-  MAX_CUSTOM_INSTRUCTIONS_LENGTH,
-  validateCustomInstructions,
-} from '../utils/promptBuilder';
+import { Sparkles, X } from 'lucide-react';
 import { ModelSelector } from './ModelSelector';
 import { RetrievalSpectrumSection } from './RetrievalSpectrumSection';
 import {
@@ -32,65 +23,10 @@ import {
 
 interface ConfigureChatModalProps {
   isOpen: boolean;
-  config: CustomInstructionsConfig;
   onClose: () => void;
-  onSave: (nextConfig: CustomInstructionsConfig) => void;
 }
 
-const GOAL_OPTIONS: Array<{
-  id: GoalPreset;
-  label: string;
-  description: string;
-}> = [
-  {
-    id: 'default',
-    label: 'Default',
-    description: 'Best for general-purpose research and exact grounded answers.',
-  },
-  {
-    id: 'learning-guide',
-    label: 'Learning Guide',
-    description: 'Best for educational content, breaking down concepts step by step.',
-  },
-  {
-    id: 'custom',
-    label: 'Custom',
-    description: 'Define exact formatting, persona, rules, or extraction instructions.',
-  },
-];
-
-const LENGTH_OPTIONS: Array<{ id: ResponseLength; label: string }> = [
-  { id: 'default', label: 'Default' },
-  { id: 'longer', label: 'Longer' },
-  { id: 'shorter', label: 'Shorter' },
-];
-
-const INSTRUCTION_TEMPLATES = [
-  {
-    label: 'Exact direct answer',
-    text: 'Provide the exact direct answer in the very first sentence using exact figures, terms, and dates from the sources. Follow with concise bullet points citing verbatim evidence. Never speculate.',
-  },
-  {
-    label: 'Strict Q&A extractor',
-    text: 'Answer strictly using verbatim facts from the selected sources. Output a short "Direct Answer" followed by "Supporting Evidence" quoting the exact source sentences. If any part is missing from the sources, state "Not stated in sources."',
-  },
-  {
-    label: 'Technical analyst',
-    text: 'Respond as a senior technical analyst. Prioritize exact thresholds, architecture names, root causes, and chronological dates. Present comparisons cleanly and flag any contradictions between sources.',
-  },
-];
-
-export function ConfigureChatModal({
-  isOpen,
-  config,
-  onClose,
-  onSave,
-}: ConfigureChatModalProps) {
-  const [goalPreset, setGoalPreset] = useState<GoalPreset>(config.goalPreset);
-  const [customText, setCustomText] = useState<string>(config.customText);
-  const [responseLength, setResponseLength] = useState<ResponseLength>(
-    config.responseLength
-  );
+export function ConfigureChatModal({ isOpen, onClose }: ConfigureChatModalProps) {
   const [retrievalEngine, setRetrievalEngine] = useState<RetrievalEngineOption>(
     getRetrievalEngine()
   );
@@ -106,13 +42,9 @@ export function ConfigureChatModal({
   const [retrievalTuning, setRetrievalTuning] = useState<RetrievalTuningConfig>(
     getRetrievalTuningConfig()
   );
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
-    setGoalPreset(config.goalPreset);
-    setCustomText(config.customText);
-    setResponseLength(config.responseLength);
     setRetrievalEngine(getRetrievalEngine());
     setAutoFallback(getAutoModelFallback());
     setStreamingEnabled(getStreamingEnabled());
@@ -120,7 +52,6 @@ export function ConfigureChatModal({
     setStyleModeCitations(getStyleModeCitationsEnabled());
     setVisualPdfEnabled(getVisualPdfEnabled());
     setRetrievalTuning(getRetrievalTuningConfig());
-    setError(null);
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -129,32 +60,9 @@ export function ConfigureChatModal({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, config, onClose]);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
-
-  const handleSave = (e: React.FormEvent) => {
-    e.preventDefault();
-    const candidate: CustomInstructionsConfig = {
-      goalPreset,
-      customText: customText.trim(),
-      responseLength,
-    };
-    const validationErr = validateCustomInstructions(candidate);
-    if (validationErr) {
-      setError(validationErr);
-      return;
-    }
-    onSave(candidate);
-    onClose();
-  };
-
-  const handleReset = () => {
-    setGoalPreset('default');
-    setCustomText('');
-    setResponseLength('default');
-    setError(null);
-  };
 
   return (
     <div
@@ -178,124 +86,23 @@ export function ConfigureChatModal({
               id="configure-chat-title"
               className="text-lg font-semibold text-slate-900"
             >
-              Configure chat
+              Tuning &amp; Model Settings
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Customize how Gemini reasons over your selected sources and formats exact
-              answers.
+              Adjust reasoning model, thinking depth, Retrieval Complexity Spectrum, streaming, and citation behavior.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close configure chat dialog"
+            aria-label="Close tuning settings dialog"
             className="p-2 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <form
-          onSubmit={handleSave}
-          className="p-6 overflow-y-auto notebook-scroll space-y-6"
-        >
-          {error && (
-            <div
-              role="alert"
-              className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800 flex items-start gap-2"
-            >
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {/* Section 1: Conversational Goal / Custom Instructions */}
-          <fieldset className="space-y-3">
-            <legend className="text-sm font-semibold text-slate-900">
-              Define your conversational goal, style, or role
-            </legend>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              {GOAL_OPTIONS.map((option) => {
-                const selected = goalPreset === option.id;
-                return (
-                  <button
-                    key={option.id}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => {
-                      setGoalPreset(option.id);
-                      setError(null);
-                    }}
-                    className={`text-left p-3.5 rounded-xl border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] ${
-                      selected
-                        ? 'border-[#1A73E8] bg-[#E8F0FE]/60 text-slate-900'
-                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 mb-1">
-                      <span className="text-sm font-semibold">{option.label}</span>
-                      {selected && (
-                        <Check className="w-4 h-4 text-[#1A73E8] shrink-0" />
-                      )}
-                    </div>
-                    <p className="text-xs text-slate-500 leading-relaxed">
-                      {option.description}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-
-            {goalPreset === 'custom' && (
-              <div className="pt-1 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="custom-instructions-textarea"
-                    className="text-xs font-medium text-slate-700"
-                  >
-                    Custom instructions
-                  </label>
-                  <span className="text-xs text-slate-400 tabular-nums">
-                    {customText.length.toLocaleString()} /{' '}
-                    {MAX_CUSTOM_INSTRUCTIONS_LENGTH.toLocaleString()}
-                  </span>
-                </div>
-                <textarea
-                  id="custom-instructions-textarea"
-                  rows={5}
-                  value={customText}
-                  onChange={(e) => {
-                    setCustomText(e.target.value);
-                    setError(null);
-                  }}
-                  placeholder="Describe how Gemini should answer from your sources (e.g. exact tone, answer format, required fields, strict citation behavior)..."
-                  className="w-full p-3.5 text-sm leading-relaxed bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#1A73E8] focus:ring-2 focus:ring-[#1A73E8]/15 resize-y"
-                />
-
-                <div className="space-y-1.5">
-                  <p className="text-[11.5px] text-slate-500">Quick templates</p>
-                  <div className="flex flex-wrap gap-2">
-                    {INSTRUCTION_TEMPLATES.map((tpl) => (
-                      <button
-                        key={tpl.label}
-                        type="button"
-                        onClick={() => {
-                          setCustomText(tpl.text);
-                          setError(null);
-                        }}
-                        className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
-                      >
-                        {tpl.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-          </fieldset>
-
-          {/* Section: Gemini Model & RAG Engine */}
+        <div className="p-6 overflow-y-auto notebook-scroll space-y-5">
           <div className="space-y-3 p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl">
             <div className="flex items-center justify-between gap-3">
               <div>
@@ -304,7 +111,7 @@ export function ConfigureChatModal({
                   Gemini Reasoning Model
                 </p>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Select the reasoning model & thinking level (RAG uses gemini-embedding-2).
+                  Select the reasoning model &amp; thinking level (response length is locked to longer detailed mode).
                 </p>
               </div>
               <ModelSelector />
@@ -315,7 +122,7 @@ export function ConfigureChatModal({
                 <div>
                   <p className="text-xs font-medium text-slate-800">RAG Retrieval Engine</p>
                   <p className="text-[11px] text-slate-500">
-                    Multi-Key Hybrid RAG works across all rotated keys; File Search uses Google’s managed store (tied to 1 key).
+                    Multi-Key Hybrid RAG ranks retrieved reports with gemini-embedding-2; File Search queries direct store chunks.
                   </p>
                 </div>
                 <div className="inline-flex p-0.5 bg-slate-200/70 rounded-lg text-[11px]">
@@ -377,7 +184,7 @@ export function ConfigureChatModal({
 
               <div className="pt-2 border-t border-slate-200/70 space-y-1.5">
                 <p className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">
-                  Optional Experience Settings
+                  Experience Settings
                 </p>
 
                 <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
@@ -433,67 +240,22 @@ export function ConfigureChatModal({
                     }}
                     className="rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8]"
                   />
-                  <span>Visual PDF page viewer &amp; page-level citation scroll</span>
+                  <span>Visual PDF page viewer preference</span>
                 </label>
               </div>
             </div>
           </div>
 
-          {/* Section 2: Response Length */}
-          <fieldset className="space-y-3">
-            <legend className="text-sm font-semibold text-slate-900">
-              Choose your response length
-            </legend>
-
-            <div className="inline-flex p-1 bg-slate-100 rounded-xl gap-1">
-              {LENGTH_OPTIONS.map((opt) => {
-                const selected = responseLength === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => setResponseLength(opt.id)}
-                    className={`px-4 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] ${
-                      selected
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </fieldset>
-
-          {/* Footer Actions */}
-          <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-3">
+          <div className="pt-2 flex justify-end">
             <button
               type="button"
-              onClick={handleReset}
-              className="text-xs font-medium text-slate-500 hover:text-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] rounded px-1 py-0.5"
+              onClick={onClose}
+              className="px-5 py-2 text-sm font-medium bg-[#1A73E8] hover:bg-[#1557B0] text-white rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] focus-visible:ring-offset-1"
             >
-              Reset to default
+              Done
             </button>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="px-5 py-2 text-sm font-medium bg-[#1A73E8] hover:bg-[#1557B0] text-white rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] focus-visible:ring-offset-1"
-              >
-                Save
-              </button>
-            </div>
           </div>
-        </form>
+        </div>
       </div>
     </div>
   );

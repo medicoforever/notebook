@@ -995,6 +995,13 @@ function isStyleDraftingMode(
   customInstructions: CustomInstructionsConfig,
   question: string
 ): boolean {
+  if (
+    /\b(uploaded sample reports|style of sample reports|attending feedback & teaching points|draft a complete report based on these findings)\b/i.test(
+      question
+    )
+  ) {
+    return true;
+  }
   const custom = customInstructions.customText.trim();
   if (!custom) return false;
   return /\b(style|sample|template|rephrase|draft|format|refine|heading|report|feedback|rapid|confine|verbose)\b/i.test(
@@ -1182,8 +1189,10 @@ export async function queryGroundedChatClient(params: {
     const rankedStores = selectArchiveStoresForQuery(
       distilled,
       archiveMode.modalityFilter,
-      3
+      3,
+      archiveMode.storeIds
     );
+    const metadataFilter = archiveMode.metadataFilter?.trim() || undefined;
 
     const matchedLocalPairs: Array<{ store: ArchiveShardStore; ownerKey: string }> = [];
     const proxyStoresNeeded: ArchiveShardStore[] = [];
@@ -1234,11 +1243,12 @@ export async function queryGroundedChatClient(params: {
           : customInstructions.responseLength === 'shorter'
             ? 'Keep the response concise and tight.'
             : 'Use an appropriate balanced length.';
+      const customTrim = customInstructions.customText.trim();
       const fsSystem = draftingMode
         ? [
-            'MANDATORY USER CUSTOM INSTRUCTIONS:',
-            customInstructions.customText.trim(),
-            '',
+            ...(customTrim
+              ? ['MANDATORY USER CUSTOM INSTRUCTIONS:', customTrim, '']
+              : []),
             'STYLE & GROUNDING RULES:',
             '1. Retrieve sample reports from the archive.db File Search store and strictly mirror their structure, section labels, and medical lexicon.',
             '2. Do NOT copy patient dates, patient IDs, ages/genders, or doctor signatures from sample reports.',
@@ -1256,6 +1266,7 @@ export async function queryGroundedChatClient(params: {
               fileSearch: {
                 fileSearchStoreNames: [target.store.storeName],
                 topK: retrievalParams.fileSearchTopK,
+                ...(metadataFilter ? { metadataFilter } : {}),
               },
             },
           ],
@@ -1338,6 +1349,7 @@ export async function queryGroundedChatClient(params: {
                   fileSearch: {
                     fileSearchStoreNames: [store.storeName],
                     topK: retrievalParams.fileSearchTopK,
+                    ...(metadataFilter ? { metadataFilter } : {}),
                   },
                 },
               ],
@@ -1395,6 +1407,7 @@ export async function queryGroundedChatClient(params: {
                   storeName: st.storeName,
                   query: fsRetrievalQuery,
                   topK: retrievalParams.fileSearchTopK,
+                  ...(metadataFilter ? { metadataFilter } : {}),
                 })),
               }),
             });
@@ -1629,12 +1642,13 @@ export async function queryGroundedChatClient(params: {
       ? '4. Do NOT add artificial markdown headings (#, ##) or bold labels (**...**) unless present in samples. Include inline clickable [1], [2] citations referencing exact passages from SELECTED SOURCES that supplied the phrasing, template structure, or teaching points.'
       : '4. Do NOT add artificial markdown headings (#, ##), bold labels (**...**), or [1]/[2] citation brackets inside a drafted report unless present in the uploaded sample reports or explicitly requested.';
 
+    const customTrim = customInstructions.customText.trim();
     const systemInstructionText = [
-      'You are an expert assistant following the user’s custom instructions and uploaded reference documents.',
+      'You are an expert assistant following the user’s instructions and uploaded reference documents.',
       '',
-      'MANDATORY USER CUSTOM INSTRUCTIONS (HIGHEST PRIORITY):',
-      customInstructions.customText.trim(),
-      '',
+      ...(customTrim
+        ? ['MANDATORY USER CUSTOM INSTRUCTIONS (HIGHEST PRIORITY):', customTrim, '']
+        : []),
       'REFERENCE DOCUMENT & STYLE RULES:',
       '1. Use the SELECTED SOURCES below as your template database for report structure, section labels, medical terminology, lexicon, and phrasing.',
       '2. Preserve EVERY finding, measurement, quadrant, and clinical profile detail provided by the user while refining resident wording/typos into expert consultant phrasing.',

@@ -1,16 +1,12 @@
-import type {
-  ArchiveModeConfig,
-  ChatMessage,
-  CustomInstructionsConfig,
-  Notebook,
-} from '../types/notebook';
+import type { ChatMessage, Notebook } from '../types/notebook';
 import {
   BUILTIN_NOTEBOOK_CATALOG,
   instantiateCatalogNotebooks,
+  LOCKED_CUSTOM_INSTRUCTIONS,
 } from '../data/notebookCatalog';
 
-const WORKSPACE_STORAGE_KEY_V2 = 'sourcenotebook_workspace_v2';
-const LEGACY_STORAGE_KEY_V1 = 'sourcenotebook_state_v1';
+const WORKSPACE_STORAGE_KEY_V3 = 'sourcenotebook_workspace_v3';
+const LEGACY_KEYS = ['sourcenotebook_state_v1', 'sourcenotebook_workspace_v2'];
 
 const IDB_NAME = 'SourceNotebookDB';
 const IDB_VERSION = 4;
@@ -18,19 +14,15 @@ const IDB_STORE = 'state';
 const IDB_WORKSPACE_STORE = 'workspace';
 const IDB_EMBEDDINGS_STORE = 'embeddings';
 const IDB_PDF_BLOBS_STORE = 'pdfBlobs';
-const IDB_WORKSPACE_KEY = 'workspace_v2';
+const IDB_WORKSPACE_KEY = 'workspace_v3';
 
 export interface PersistedNotebookUserState {
   messages: ChatMessage[];
-  customInstructions?: CustomInstructionsConfig;
-  archiveMode?: ArchiveModeConfig;
-  deselectedSourceIds?: string[];
-  summary?: string;
   updatedAt?: string;
 }
 
-export interface PersistedWorkspaceV2 {
-  version: 2;
+export interface PersistedWorkspaceV3 {
+  version: 3;
   activeNotebookId: string;
   byNotebookId: Record<string, PersistedNotebookUserState>;
 }
@@ -71,55 +63,40 @@ function openDatabase(): Promise<IDBDatabase> {
   });
 }
 
-export function extractWorkspaceV2(
+export function extractWorkspaceV3(
   notebooks: Notebook[],
   activeNotebookId: string
-): PersistedWorkspaceV2 {
+): PersistedWorkspaceV3 {
   const byNotebookId: Record<string, PersistedNotebookUserState> = {};
   for (const nb of notebooks) {
-    const deselected = nb.sources.filter((s) => !s.selected).map((s) => s.id);
-    const hasCustom =
-      nb.customInstructions.goalPreset !== 'default' ||
-      nb.customInstructions.customText.trim().length > 0 ||
-      nb.customInstructions.responseLength !== 'default';
-    const hasArchiveOverride = Boolean(nb.archiveMode?.enabled);
-    if (nb.messages.length > 0 || deselected.length > 0 || hasCustom || hasArchiveOverride) {
+    if (nb.messages.length > 0) {
       byNotebookId[nb.id] = {
         messages: nb.messages,
-        customInstructions: nb.customInstructions,
-        archiveMode: nb.archiveMode,
-        deselectedSourceIds: deselected,
         updatedAt: nb.updatedAt,
       };
     }
   }
   return {
-    version: 2,
+    version: 3,
     activeNotebookId,
     byNotebookId,
   };
 }
 
 export function mergeCatalogWithWorkspace(
-  workspace: Partial<PersistedWorkspaceV2> | null | undefined
+  workspace: Partial<PersistedWorkspaceV3> | null | undefined
 ): PersistedState & { deselectedByNotebookId: Record<string, string[]> } {
   const baseNotebooks = instantiateCatalogNotebooks();
   const validIds = new Set(baseNotebooks.map((n) => n.id));
   const byId = workspace?.byNotebookId ?? {};
-  const deselectedByNotebookId: Record<string, string[]> = {};
 
   const merged = baseNotebooks.map((nb) => {
     const saved = byId[nb.id];
     if (!saved) return nb;
-    if (Array.isArray(saved.deselectedSourceIds) && saved.deselectedSourceIds.length > 0) {
-      deselectedByNotebookId[nb.id] = saved.deselectedSourceIds;
-    }
     return {
       ...nb,
-      summary: saved.summary || nb.summary,
       messages: Array.isArray(saved.messages) ? saved.messages : [],
-      customInstructions: saved.customInstructions ?? nb.customInstructions,
-      archiveMode: saved.archiveMode ?? nb.archiveMode,
+      customInstructions: { ...LOCKED_CUSTOM_INSTRUCTIONS },
       updatedAt: saved.updatedAt ?? nb.updatedAt,
     };
   });
@@ -132,7 +109,7 @@ export function mergeCatalogWithWorkspace(
   return {
     notebooks: merged,
     activeNotebookId,
-    deselectedByNotebookId,
+    deselectedByNotebookId: {},
   };
 }
 
@@ -193,7 +170,7 @@ export async function loadWorkspaceStateAsync(): Promise<
 > {
   try {
     const db = await openDatabase();
-    const raw = await new Promise<Partial<PersistedWorkspaceV2> | null>((resolve) => {
+    const raw = await new Promise<Partial<PersistedWorkspaceV3> | null>((resolve) => {
       if (!db.objectStoreNames.contains(IDB_WORKSPACE_STORE)) {
         resolve(null);
         return;
@@ -202,11 +179,11 @@ export async function loadWorkspaceStateAsync(): Promise<
       const store = tx.objectStore(IDB_WORKSPACE_STORE);
       const req = store.get(IDB_WORKSPACE_KEY);
       req.onsuccess = () => {
-        resolve((req.result as Partial<PersistedWorkspaceV2> | undefined) ?? null);
+        resolve((req.result as Partial<PersistedWorkspaceV3> | undefined) ?? null);
       };
       req.onerror = () => resolve(null);
     });
-    if (raw && raw.version === 2) {
+    if (raw && raw.version === 3) {
       return mergeCatalogWithWorkspace(raw);
     }
   } catch {
@@ -219,11 +196,11 @@ export async function saveWorkspaceStateAsync(
   notebooks: Notebook[],
   activeNotebookId: string
 ): Promise<void> {
-  const payload = extractWorkspaceV2(notebooks, activeNotebookId);
+  const payload = extractWorkspaceV3(notebooks, activeNotebookId);
   try {
     const serialized = JSON.stringify(payload);
     if (serialized.length < 3_500_000) {
-      window.localStorage.setItem(WORKSPACE_STORAGE_KEY_V2, serialized);
+      window.localStorage.setItem(WORKSPACE_STORAGE_KEY_V3, serialized);
     }
   } catch {
     // Ignore localStorage quota errors
@@ -247,16 +224,17 @@ export function loadWorkspaceState(): PersistedState & {
   deselectedByNotebookId: Record<string, string[]>;
 } {
   try {
-    const rawV2 = window.localStorage.getItem(WORKSPACE_STORAGE_KEY_V2);
-    if (rawV2) {
-      const parsed = JSON.parse(rawV2) as Partial<PersistedWorkspaceV2>;
-      if (parsed && parsed.version === 2) {
-        return mergeCatalogWithWorkspace(parsed);
+    for (const oldKey of LEGACY_KEYS) {
+      if (window.localStorage.getItem(oldKey)) {
+        window.localStorage.removeItem(oldKey);
       }
     }
-    // Clear giant legacy v1 localStorage cache cleanly so space stays free
-    if (window.localStorage.getItem(LEGACY_STORAGE_KEY_V1)) {
-      window.localStorage.removeItem(LEGACY_STORAGE_KEY_V1);
+    const rawV3 = window.localStorage.getItem(WORKSPACE_STORAGE_KEY_V3);
+    if (rawV3) {
+      const parsed = JSON.parse(rawV3) as Partial<PersistedWorkspaceV3>;
+      if (parsed && parsed.version === 3) {
+        return mergeCatalogWithWorkspace(parsed);
+      }
     }
   } catch {
     // Fall back to fresh catalog

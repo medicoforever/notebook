@@ -193,19 +193,19 @@ test('selectArchiveStoresForQuery routes MRI, CT, and US queries to matching arc
     'auto',
     2
   );
-  assert.equal(mriShoulder[0].id, 'k1_mri_msk_and_specialty');
+  assert.equal(mriShoulder[0].id, 'k1_mri_msk_x');
 
   const ctChest = selectArchiveStoresForQuery(
     'HRCT thorax ground glass haziness bilateral lower lobes',
     'auto',
     2
   );
-  assert.equal(ctChest[0].id, 'k4_ct_chest_mammo');
+  assert.equal(ctChest[0].id, 'k4_ct_chest_angio_kub');
 
   const usPelvis = selectArchiveStoresForQuery(
     'TVS pelvis uterus thickened endometrium ovary',
     'US',
     2
   );
-  assert.equal(usPelvis[0].id, 'k7_us_pelvis_obs');
+  assert.equal(usPelvis[0].id, 'k7_us_obs_pelvis');
 });

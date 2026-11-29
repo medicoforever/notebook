@@ -1,17 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfigureChatModal } from './components/ConfigureChatModal';
 import { SourcesPanel } from './components/SourcesPanel';
 import { TopBar } from './components/TopBar';
-import { DEFAULT_ARCHIVE_NOTEBOOK_ID } from './data/archiveStores';
-import { loadBuiltinNotebookSources } from './data/notebookCatalog';
+import { LOCKED_CUSTOM_INSTRUCTIONS } from './data/notebookCatalog';
 import type {
   ActiveCitationFocus,
   ArchiveModalityFilter,
   ChatMessage,
   Citation,
-  CustomInstructionsConfig,
   Notebook,
   Source,
 } from './types/notebook';
@@ -31,12 +29,15 @@ import {
   queryGroundedChatClient,
 } from './services/geminiClient';
 
+function buildFirstTurnResidentDraftPrompt(rawFindings: string): string {
+  return (
+    `I have the following raw findings {${rawFindings.trim()}}. Draft a complete report based on these findings. These are findings by my visual interpretation. And be aware that my visual interpretation may be wrong since I am a radiology resident only. Do not simply copy my raw wording. Act as an expert attending radiologist refining a resident's draft. You must translate my descriptive findings into the polished, expert medical terminology, lexicon, and phrasing used in the uploaded sample reports. You MUST format it exactly like the style of sample reports in the uploaded document with an appropriate impression.\n\n` +
+    `After the report, append a separate section titled 'Attending Feedback & Teaching Points'. In this section, analyze my raw findings against the uploaded database. Based on the pathologies I identified, point out any subtle associated findings, secondary signs, or critical 'pertinent negatives' that a resident typically misses in this specific type of case, so I know what else to look for on the images.`
+  );
+}
+
 export default function App() {
   const initialState = useMemo(() => loadWorkspaceState(), []);
-  const deselectedByNbRef = useRef<Record<string, string[]>>(
-    initialState.deselectedByNotebookId
-  );
-
   const [notebooks, setNotebooks] = useState<Notebook[]>(initialState.notebooks);
   const [activeNotebookId, setActiveNotebookId] = useState<string>(
     initialState.activeNotebookId
@@ -53,7 +54,6 @@ export default function App() {
   });
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [mobileView, setMobileView] = useState<'sources' | 'chat'>('chat');
-  const [isLoadingSources, setIsLoadingSources] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
   const [isSummarizing, setIsSummarizing] = useState(false);
@@ -67,7 +67,6 @@ export default function App() {
     let cancelled = false;
     void loadWorkspaceStateAsync().then((idbState) => {
       if (!cancelled && idbState) {
-        deselectedByNbRef.current = idbState.deselectedByNotebookId;
         setNotebooks(idbState.notebooks);
         setActiveNotebookId(idbState.activeNotebookId);
       }
@@ -84,48 +83,6 @@ export default function App() {
     if (!hasHydratedIdb) return;
     saveWorkspaceState(notebooks, activeNotebook.id);
   }, [notebooks, activeNotebook.id, hasHydratedIdb]);
-
-  // Lazy-load curated sources for the currently active notebook on demand
-  useEffect(() => {
-    const nbId = activeNotebook.id;
-    const dataPath = activeNotebook.dataPath;
-    if (!dataPath || activeNotebook.sources.length > 0) {
-      setIsLoadingSources(false);
-      return;
-    }
-
-    let cancelled = false;
-    setIsLoadingSources(true);
-
-    void loadBuiltinNotebookSources(nbId)
-      .then((loadedSources) => {
-        if (cancelled) return;
-        const deselected = new Set(deselectedByNbRef.current[nbId] ?? []);
-        const applied = loadedSources.map((s) => ({
-          ...s,
-          selected: !deselected.has(s.id),
-        }));
-        setNotebooks((prev) =>
-          prev.map((nb) =>
-            nb.id === nbId && nb.sources.length === 0
-              ? { ...nb, sources: applied }
-              : nb
-          )
-        );
-      })
-      .catch((err) => {
-        console.error('[Catalog] Failed to load notebook sources:', err);
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setIsLoadingSources(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [activeNotebook.id, activeNotebook.dataPath, activeNotebook.sources.length]);
 
   const updateActiveNotebook = useCallback(
     (updater: (notebook: Notebook) => Notebook) => {
@@ -235,47 +192,35 @@ export default function App() {
   };
 
   const handleToggleSource = (sourceId: string) => {
-    updateActiveNotebook((nb) => {
-      const nextSources = nb.sources.map((s) =>
+    updateActiveNotebook((nb) => ({
+      ...nb,
+      sources: nb.sources.map((s) =>
         s.id === sourceId ? { ...s, selected: !s.selected } : s
-      );
-      deselectedByNbRef.current[nb.id] = nextSources
-        .filter((s) => !s.selected)
-        .map((s) => s.id);
-      return {
-        ...nb,
-        sources: nextSources,
-      };
-    });
+      ),
+    }));
   };
 
   const handleToggleAllSources = (selected: boolean) => {
-    updateActiveNotebook((nb) => {
-      const nextSources = nb.sources.map((s) => ({ ...s, selected }));
-      deselectedByNbRef.current[nb.id] = selected
-        ? []
-        : nextSources.map((s) => s.id);
-      return {
-        ...nb,
-        sources: nextSources,
-      };
-    });
-  };
-
-  const handleSaveCustomInstructions = (nextConfig: CustomInstructionsConfig) => {
     updateActiveNotebook((nb) => ({
       ...nb,
-      customInstructions: nextConfig,
+      sources: nb.sources.map((s) => ({ ...s, selected })),
     }));
   };
 
   const executeGroundedQuery = async (
-    question: string,
+    rawUserQuestion: string,
     priorMessages: ChatMessage[]
   ) => {
     const selectedSources = activeNotebook.sources.filter((s) => s.selected);
     const archiveEnabled = Boolean(activeNotebook.archiveMode?.enabled);
     if (selectedSources.length === 0 && !archiveEnabled) return;
+
+    // First message in conversation wraps user's raw findings into {REPORT} silently;
+    // subsequent follow-up turns send exact user text without wrapping.
+    const isFirstUserTurn = !priorMessages.some((m) => m.role === 'user');
+    const promptForModel = isFirstUserTurn
+      ? buildFirstTurnResidentDraftPrompt(rawUserQuestion)
+      : rawUserQuestion;
 
     setIsSending(true);
     setStreamingContent('');
@@ -286,9 +231,9 @@ export default function App() {
         .map((m) => ({ role: m.role, content: m.content }));
 
       const data = await queryGroundedChatClient({
-        question,
+        question: promptForModel,
         sources: selectedSources,
-        customInstructions: activeNotebook.customInstructions,
+        customInstructions: { ...LOCKED_CUSTOM_INSTRUCTIONS },
         history: historyPayload,
         archiveMode: activeNotebook.archiveMode,
         onStreamDelta: (partialText) => setStreamingContent(partialText),
@@ -375,6 +320,7 @@ export default function App() {
     updateActiveNotebook((nb) => ({
       ...nb,
       archiveMode: {
+        ...nb.archiveMode,
         enabled,
         modalityFilter: nb.archiveMode?.modalityFilter ?? 'auto',
       },
@@ -385,6 +331,7 @@ export default function App() {
     updateActiveNotebook((nb) => ({
       ...nb,
       archiveMode: {
+        ...nb.archiveMode,
         enabled: nb.archiveMode?.enabled ?? true,
         modalityFilter,
       },
@@ -411,24 +358,12 @@ export default function App() {
     }
   };
 
-  const hasCustomInstructions =
-    activeNotebook.customInstructions.goalPreset !== 'default' ||
-    activeNotebook.customInstructions.responseLength !== 'default';
-
-  const selectedSourcesCount = activeNotebook.sources.filter((s) => s.selected).length;
-  const totalSourcesCount =
-    activeNotebook.sources.length > 0
-      ? activeNotebook.sources.length
-      : activeNotebook.sourceCount ?? 0;
-
   return (
     <div className="h-dvh flex flex-col bg-[#F6F8FC] overflow-hidden">
       <TopBar
         notebooks={notebooks}
         activeNotebook={activeNotebook}
         onSelectNotebook={handleSelectNotebook}
-        onOpenConfigureChat={() => setIsConfigureChatOpen(true)}
-        hasCustomInstructions={hasCustomInstructions}
         apiKeyCount={apiKeyCount}
         proxyConfigured={proxyConfigured}
         onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
@@ -452,7 +387,7 @@ export default function App() {
                 : 'text-slate-600'
             }`}
           >
-            Sources ({selectedSourcesCount}/{totalSourcesCount})
+            Sources ({(activeNotebook.reportCount ?? 0).toLocaleString()})
           </button>
           <button
             type="button"
@@ -472,7 +407,7 @@ export default function App() {
 
       {/* Main Two-Pane Notebook Workspace */}
       <div className="flex-1 min-h-0 p-3 lg:p-4 flex gap-4 overflow-hidden">
-        {/* Left Pane: Sources & Source Viewer */}
+        {/* Left Pane: Sources & Archive Store */}
         {!isSidebarCollapsed && (
           <div
             className={`${
@@ -480,13 +415,13 @@ export default function App() {
             } lg:block lg:w-[340px] xl:w-[370px] shrink-0 h-full min-h-0`}
           >
             <SourcesPanel
+              notebookTitle={activeNotebook.title}
+              reportCount={activeNotebook.reportCount ?? 0}
               sources={activeNotebook.sources}
-              isLoadingSources={isLoadingSources}
               inspectedSourceId={inspectedSourceId}
               citationFocus={citationFocus}
               loadingSourceGuideId={loadingSourceGuideId}
               archiveMode={activeNotebook.archiveMode}
-              showArchiveToggle={activeNotebook.id === DEFAULT_ARCHIVE_NOTEBOOK_ID}
               onToggleArchiveEnabled={handleToggleArchiveEnabled}
               onChangeArchiveModality={handleChangeArchiveModality}
               onInspectSource={handleInspectSource}
@@ -505,7 +440,6 @@ export default function App() {
         >
           <ChatPanel
             notebook={activeNotebook}
-            isLoadingSources={isLoadingSources}
             isSending={isSending}
             streamingContent={streamingContent}
             isSummarizing={isSummarizing}
@@ -528,9 +462,7 @@ export default function App() {
 
       <ConfigureChatModal
         isOpen={isConfigureChatOpen}
-        config={activeNotebook.customInstructions}
         onClose={() => setIsConfigureChatOpen(false)}
-        onSave={handleSaveCustomInstructions}
       />
 
       <ApiKeyModal

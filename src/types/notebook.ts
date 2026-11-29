@@ -71,6 +71,8 @@ export type ArchiveModalityFilter = 'auto' | 'MRI' | 'CT' | 'US' | 'ALL';
 export interface ArchiveModeConfig {
   enabled: boolean;
   modalityFilter: ArchiveModalityFilter;
+  storeIds?: string[];
+  metadataFilter?: string;
 }
 
 export interface Notebook {

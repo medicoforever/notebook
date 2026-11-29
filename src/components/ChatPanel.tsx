@@ -39,17 +39,10 @@ interface ChatPanelProps {
   onOpenApiKeyModal?: () => void;
 }
 
-function getInstructionsSummaryLabel(config: CustomInstructionsConfig): string {
-  const parts: string[] = [];
-  if (config.goalPreset === 'learning-guide') {
-    parts.push('Learning Guide');
-  } else if (config.goalPreset === 'custom' && config.customText.trim()) {
-    parts.push('Custom instructions');
-  }
-  if (config.responseLength !== 'default') {
-    parts.push(config.responseLength === 'shorter' ? 'Shorter replies' : 'Longer replies');
-  }
-  return parts.join(' · ');
+function getInstructionsSummaryLabel(_config: CustomInstructionsConfig): string {
+  // Custom instructions & response length are permanently locked (longer replies + automatic Turn-1 resident prompt);
+  // return empty string so no editable instructions chip appears in the chat header/composer.
+  return '';
 }
 
 interface AssistantMessageCardProps {
@@ -287,7 +280,7 @@ export function ChatPanel({
             className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Configure chat</span>
+            <span>Tuning &amp; Settings</span>
           </button>
 
           {notebook.messages.length > 0 && (
@@ -345,7 +338,7 @@ export function ChatPanel({
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
                       <span>
                         {archiveEnabled
-                          ? `archive.db (${notebook.archiveMode?.modalityFilter === 'auto' ? 'Auto Route' : notebook.archiveMode?.modalityFilter})${
+                          ? `All ${(notebook.reportCount ?? 0).toLocaleString()} reports · File Search${
                               totalSources > 0 ? ` + ${selectedCount}/${totalSources} sources` : ''
                             }`
                           : `${selectedCount} of ${totalSources} ${
@@ -537,10 +530,10 @@ export function ChatPanel({
                     disabled={!hasAnyActiveGrounding || isSending}
                     placeholder={
                       !hasAnyActiveGrounding
-                        ? 'Select at least one source or enable archive.db to ask a question...'
-                        : archiveEnabled
-                          ? 'Enter raw findings or ask a clinical question across archive.db...'
-                          : 'Start typing your question...'
+                        ? 'Archive notebook not ready...'
+                        : notebook.messages.length === 0
+                          ? `Enter your raw findings for ${notebook.title} (auto-formatted into attending report + teaching points)...`
+                          : 'Ask a follow-up question (sent directly without template wrapper)...'
                     }
                     className="w-full resize-none bg-transparent text-[15px] text-slate-900 placeholder:text-slate-400 focus:outline-none leading-relaxed max-h-40 disabled:cursor-not-allowed"
                   />
@@ -553,9 +546,7 @@ export function ChatPanel({
                       data-testid="active-source-count"
                     >
                       {archiveEnabled
-                        ? `archive.db (${notebook.archiveMode?.modalityFilter === 'auto' ? 'Auto' : notebook.archiveMode?.modalityFilter})${
-                            selectedCount > 0 ? ` + ${selectedCount}` : ''
-                          }`
+                        ? `${(notebook.reportCount ?? 0).toLocaleString()} reports · File Search`
                         : `${selectedCount} ${selectedCount === 1 ? 'source' : 'sources'}`}
                     </span>
 

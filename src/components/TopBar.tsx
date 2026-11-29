@@ -5,7 +5,6 @@ import {
   ChevronDown,
   Key,
   Search,
-  SlidersHorizontal,
 } from 'lucide-react';
 import type { Notebook } from '../types/notebook';
 import { ModelSelector } from './ModelSelector';
@@ -14,22 +13,18 @@ interface TopBarProps {
   notebooks: Notebook[];
   activeNotebook: Notebook;
   onSelectNotebook: (id: string) => void;
-  onOpenConfigureChat: () => void;
-  hasCustomInstructions: boolean;
   apiKeyCount: number;
   proxyConfigured?: boolean;
   onOpenApiKeyModal: () => void;
   onModelChanged?: (modelId: string) => void;
 }
 
-const CATEGORY_TABS = ['All', 'MRI', 'CT', 'US', 'X-Ray', 'Other', 'Archive'] as const;
+const CATEGORY_TABS = ['All', 'MRI', 'CT', 'US', 'X-Ray', 'Other'] as const;
 
 export function TopBar({
   notebooks,
   activeNotebook,
   onSelectNotebook,
-  onOpenConfigureChat,
-  hasCustomInstructions,
   apiKeyCount,
   proxyConfigured = false,
   onOpenApiKeyModal,
@@ -94,7 +89,7 @@ export function TopBar({
             aria-label="Switch specialty notebook"
             aria-expanded={menuOpen}
             aria-haspopup="menu"
-            className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-800 hover:text-slate-950 hover:bg-slate-200/60 px-2.5 py-1.5 rounded-lg transition-colors max-w-[200px] sm:max-w-[320px] lg:max-w-[420px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-800 hover:text-slate-950 hover:bg-slate-200/60 px-2.5 py-1.5 rounded-lg transition-colors max-w-[200px] sm:max-w-[340px] lg:max-w-[440px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
           >
             {activeNotebook.category && (
               <span className="hidden sm:inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded bg-blue-50 text-[#1A73E8] border border-blue-200/70 shrink-0">
@@ -109,14 +104,14 @@ export function TopBar({
             <div
               role="menu"
               aria-label="Specialty Radiology Notebooks"
-              className="absolute left-0 top-full mt-1.5 w-[330px] sm:w-[400px] bg-white border border-slate-200 rounded-xl shadow-xl py-2 z-50"
+              className="absolute left-0 top-full mt-1.5 w-[330px] sm:w-[410px] bg-white border border-slate-200 rounded-xl shadow-xl py-2 z-50"
             >
               <div className="px-3 pb-2 space-y-2 border-b border-slate-100">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-slate-800">
-                    Specialty Notebooks ({notebooks.length})
+                    Radiology Notebooks ({notebooks.length})
                   </span>
-                  <span className="text-[11px] text-slate-500">Read-only curated</span>
+                  <span className="text-[11px] text-slate-500">All 1.81M reports indexed</span>
                 </div>
 
                 <div className="relative">
@@ -126,7 +121,7 @@ export function TopBar({
                     type="search"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search study (e.g. knee, ankle, hrct, doppler)..."
+                    placeholder="Search study (e.g. wrist, ankle, knee, hrct, doppler)..."
                     className="w-full h-8 pl-8 pr-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-[#1A73E8]"
                   />
                 </div>
@@ -160,7 +155,6 @@ export function TopBar({
                 ) : (
                   filteredNotebooks.map((nb) => {
                     const isActive = nb.id === activeNotebook.id;
-                    const srcCount = nb.sourceCount ?? nb.sources.length;
                     return (
                       <button
                         key={nb.id}
@@ -189,10 +183,7 @@ export function TopBar({
                             </span>
                           </span>
                           <span className="block text-[11px] text-slate-500 tabular-nums mt-0.5">
-                            {srcCount} {srcCount === 1 ? 'source' : 'sources'}
-                            {typeof nb.reportCount === 'number' && nb.reportCount > 0
-                              ? ` · ${nb.reportCount.toLocaleString()} reports`
-                              : ''}
+                            All {(nb.reportCount ?? 0).toLocaleString()} reports · File Search
                           </span>
                         </span>
                       </button>
@@ -205,7 +196,7 @@ export function TopBar({
         </div>
       </div>
 
-      {/* Zone 2 & 3: Model Selector, API Keys & Custom instructions */}
+      {/* Zone 2 & 3: Model Selector & API Keys */}
       <div className="flex items-center gap-2 sm:gap-3 shrink-0">
         <ModelSelector onModelChanged={onModelChanged} />
 
@@ -250,20 +241,6 @@ export function TopBar({
             </span>
           </button>
         )}
-
-        <button
-          type="button"
-          onClick={onOpenConfigureChat}
-          className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] focus-visible:ring-offset-1 ${
-            hasCustomInstructions
-              ? 'bg-[#1A73E8] text-white hover:bg-[#1557B0]'
-              : 'bg-white text-slate-800 border border-slate-300 hover:bg-slate-50'
-          }`}
-        >
-          <SlidersHorizontal className="w-4 h-4" />
-          <span className="hidden sm:inline">Custom instructions</span>
-          <span className="sm:hidden">Instructions</span>
-        </button>
       </div>
     </header>
   );

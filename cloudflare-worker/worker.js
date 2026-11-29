@@ -158,7 +158,7 @@ async function handleArchiveRetrieve(request, env, headers) {
     return jsonResponse({ error: { message: 'Invalid JSON body.' } }, 400, headers);
   }
 
-  const requests = Array.isArray(body?.requests) ? body.requests.slice(0, 5) : [];
+  const requests = Array.isArray(body?.requests) ? body.requests.slice(0, 6) : [];
   if (requests.length === 0) {
     return jsonResponse({ error: { message: 'requests array is required.' } }, 400, headers);
   }
@@ -180,16 +180,16 @@ async function handleArchiveRetrieve(request, env, headers) {
       }
 
       const topK = Math.max(4, Math.min(36, Number(item.topK) || 16));
+      const fsTool = {
+        fileSearchStoreNames: [item.storeName],
+        topK,
+      };
+      if (item.metadataFilter && typeof item.metadataFilter === 'string') {
+        fsTool.metadataFilter = item.metadataFilter;
+      }
       const payload = {
         contents: [{ role: 'user', parts: [{ text: String(item.query || '') }] }],
-        tools: [
-          {
-            fileSearch: {
-              fileSearchStoreNames: [item.storeName],
-              topK,
-            },
-          },
-        ],
+        tools: [{ fileSearch: fsTool }],
         generationConfig: {
           thinkingConfig: { thinkingLevel: 'MINIMAL' },
         },
