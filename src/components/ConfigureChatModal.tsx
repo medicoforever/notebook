@@ -190,15 +190,15 @@ export function ConfigureChatModal({ isOpen, onClose }: ConfigureChatModalProps)
                 }}
               />
 
-              {/* Optional Agentic Retrieval System */}
+              {/* Optional Agentic Retrieval System (Modular Toggles · Default OFF) */}
               <div className="p-3 rounded-xl border border-slate-200 bg-white space-y-2.5">
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <p className="text-xs font-semibold text-slate-800">
-                      Optional Agentic Retrieval Inspector (Default OFF)
+                      Optional Agentic RAG System (Default OFF)
                     </p>
                     <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
-                      Evaluates Round 1 retrieved samples against your findings; if coverage or terminology looks weak, expands resident phrasing into consultant queries and runs corrective re-retrieval before answering.
+                      NotebookLM-style hybrid &amp; corrective pipeline: keep OFF for fastest 1-pass lookups, or turn ON and toggle individual techniques below.
                     </p>
                   </div>
                   <input
@@ -218,60 +218,127 @@ export function ConfigureChatModal({ isOpen, onClose }: ConfigureChatModalProps)
                 </div>
 
                 {agenticCfg.enabled && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-100">
-                    <label className="block text-[11px] text-slate-700 space-y-1">
-                      <span className="font-medium text-slate-600 block">
-                        Inspector &amp; Query Agent Model
-                      </span>
-                      <select
-                        value={agenticCfg.agentModel}
-                        onChange={(e) => {
-                          const next: AgenticRetrievalConfig = {
-                            ...agenticCfg,
-                            agentModel: e.target.value,
-                          };
-                          setAgenticCfg(next);
-                          saveAgenticRetrievalConfig(next);
-                        }}
-                        className="w-full h-8 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-[#1A73E8]"
-                      >
-                        <option value="auto">Auto (Fast Flash Grader)</option>
-                        <option value="selected">Match Active Reasoning Model</option>
-                        {AVAILABLE_MODELS.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                  <div className="space-y-3 pt-2 border-t border-slate-100">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <label className="block text-[11px] text-slate-700 space-y-1">
+                        <span className="font-medium text-slate-600 block">
+                          Agent &amp; Reranker Model
+                        </span>
+                        <select
+                          value={agenticCfg.agentModel}
+                          onChange={(e) => {
+                            const next: AgenticRetrievalConfig = {
+                              ...agenticCfg,
+                              agentModel: e.target.value,
+                            };
+                            setAgenticCfg(next);
+                            saveAgenticRetrievalConfig(next);
+                          }}
+                          className="w-full h-8 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-[#1A73E8]"
+                        >
+                          <option value="auto">Auto (Fast Flash Grader)</option>
+                          <option value="selected">Match Active Reasoning Model</option>
+                          {AVAILABLE_MODELS.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
 
-                    <div className="text-[11px] text-slate-700 space-y-1">
-                      <span className="font-medium text-slate-600 block">
-                        Max Corrective Rounds
-                      </span>
-                      <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-lg">
-                        {([1, 2] as const).map((rounds) => (
-                          <button
-                            key={rounds}
-                            type="button"
-                            onClick={() => {
+                      <div className="text-[11px] text-slate-700 space-y-1">
+                        <span className="font-medium text-slate-600 block">
+                          Max CRAG Refinement Rounds
+                        </span>
+                        <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-lg">
+                          {([1, 2] as const).map((rounds) => (
+                            <button
+                              key={rounds}
+                              type="button"
+                              onClick={() => {
+                                const next: AgenticRetrievalConfig = {
+                                  ...agenticCfg,
+                                  maxRefinementRounds: rounds,
+                                };
+                                setAgenticCfg(next);
+                                saveAgenticRetrievalConfig(next);
+                              }}
+                              className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
+                                agenticCfg.maxRefinementRounds === rounds
+                                  ? 'bg-white text-[#1A73E8] shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {rounds === 1 ? '1 Extra Round' : '2 Deep Rounds'}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                      <p className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
+                        Individual Agentic &amp; Hybrid Options
+                      </p>
+                      {(
+                        [
+                          {
+                            key: 'enableHyDE',
+                            label: 'HyDE Query Translation',
+                            desc: 'Translates rough/resident phrasing into formal consultant terms before retrieval.',
+                          },
+                          {
+                            key: 'enableWholeReportContinuity',
+                            label: 'Whole-Report Boundary Continuity',
+                            desc: 'Stitches truncated === TITLE === / IMPRESSION reports and widens context cutoff to 160k chars.',
+                          },
+                          {
+                            key: 'enableHybridArchiveFusion',
+                            label: 'Hybrid BM25 + Synonym + Embedding-2 Fusion',
+                            desc: 'Forces client-side keyword + semantic RRF scoring over all pooled File Search chunks.',
+                          },
+                          {
+                            key: 'enableLlmReranking',
+                            label: 'Listwise LLM Reranker (RankGPT)',
+                            desc: 'Jointly screens top 24 candidates to filter out false matches/negations and rank best templates first.',
+                          },
+                          {
+                            key: 'enableCragLoop',
+                            label: 'CRAG Pre-Draft Coverage Inspector',
+                            desc: 'Checks Round 1 retrieved coverage and issues refined follow-up searches if gaps remain.',
+                          },
+                          {
+                            key: 'enablePostDraftSelfRag',
+                            label: 'Post-Draft Self-RAG Verification Hop',
+                            desc: 'Double-checks finished draft against all findings and runs a polish pass if anything was missed.',
+                          },
+                        ] as const
+                      ).map((opt) => (
+                        <label
+                          key={opt.key}
+                          className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none py-0.5"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(agenticCfg[opt.key])}
+                            onChange={(e) => {
                               const next: AgenticRetrievalConfig = {
                                 ...agenticCfg,
-                                maxRefinementRounds: rounds,
+                                [opt.key]: e.target.checked,
                               };
                               setAgenticCfg(next);
                               saveAgenticRetrievalConfig(next);
                             }}
-                            className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
-                              agenticCfg.maxRefinementRounds === rounds
-                                ? 'bg-white text-[#1A73E8] shadow-xs'
-                                : 'text-slate-600 hover:text-slate-900'
-                            }`}
-                          >
-                            {rounds === 1 ? '1 Extra Round' : '2 Deep Rounds'}
-                          </button>
-                        ))}
-                      </div>
+                            className="mt-0.5 rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8] shrink-0"
+                          />
+                          <span>
+                            <strong className="font-medium text-slate-800">{opt.label}</strong>
+                            <span className="block text-[10.5px] text-slate-500 leading-snug">
+                              {opt.desc}
+                            </span>
+                          </span>
+                        </label>
+                      ))}
                     </div>
                   </div>
                 )}

@@ -33,6 +33,11 @@ import {
 } from '../utils/hybridRag';
 import { findQuoteRange, segmentSourceText } from '../utils/sourceChunking';
 import {
+  extractContinuationAnchors,
+  splitArchiveChunksIntoReportSegments,
+  stitchReportSegments,
+} from '../utils/agenticReportStitcher';
+import {
   ApiKeyRecord,
   getAgenticRetrievalConfig,
   getArchiveProxyConfig,
@@ -1182,12 +1187,41 @@ export async function queryGroundedChatClient(params: {
     throw lastErr;
   };
 
-  // Built-in Archive.db Sharded File Search Path (Multi-Notebook Plan + Optional Agentic Corrective Loop)
+  // Built-in Archive.db Sharded File Search Path (Multi-Notebook Plan + Modular Agentic RAG)
   let archiveVirtualSources: Source[] = [];
   let synthesisForcedKey: string | undefined;
   const retrievalNoteParts: string[] = [];
   const agenticCfg = getAgenticRetrievalConfig();
-  const runAgenticLoop = agenticCfg.enabled || forceAgenticDeepen;
+  const effectiveAgentic = forceAgenticDeepen
+    ? {
+        ...agenticCfg,
+        enabled: true,
+        maxRefinementRounds: (Math.max(2, agenticCfg.maxRefinementRounds) as 1 | 2),
+        enableHyDE: true,
+        enableWholeReportContinuity: true,
+        enableHybridArchiveFusion: true,
+        enableLlmReranking: true,
+        enableCragLoop: true,
+      }
+    : agenticCfg;
+  const runAgenticLoop = effectiveAgentic.enabled;
+
+  const callAgentModel = async (
+    targetModel: string,
+    payload: Record<string, unknown>,
+    hasKeys: boolean,
+    allowProxy: boolean
+  ) => {
+    if (hasKeys) {
+      return await executeWithKeyRotation((key) =>
+        callGeminiGenerate(key, targetModel, payload)
+      );
+    }
+    if (allowProxy) {
+      return await callGeminiGenerate(PROXY_KEY_SENTINEL, targetModel, payload);
+    }
+    throw new Error('No key available for agent model');
+  };
 
   if (archiveEnabled && archiveMode) {
     const allStoredKeys = getStoredApiKeys();
@@ -1365,11 +1399,20 @@ export async function queryGroundedChatClient(params: {
       'gemini-2.5-flash',
     ];
 
+    const graderModel =
+      effectiveAgentic.agentModel === 'selected'
+        ? primaryModel
+        : effectiveAgentic.agentModel === 'auto'
+          ? 'gemini-3-flash-preview'
+          : effectiveAgentic.agentModel;
+    const rawArchiveChunkPool: string[] = [];
+
     const executeArchiveRetrievalPass = async (
       queryText: string,
       topK: number,
       roundLabel: string,
-      seenChunkHashes: Set<string>
+      seenChunkHashes: Set<string>,
+      collectRawChunks?: string[]
     ): Promise<Source[]> => {
       const localTargets: Array<{
         req: CombinedArchiveRequestTarget & { store: ArchiveShardStore };
@@ -1417,6 +1460,7 @@ export async function queryGroundedChatClient(params: {
                 const h = simpleHash(txt.slice(0, 260));
                 if (seenChunkHashes.has(h)) return false;
                 seenChunkHashes.add(h);
+                if (collectRawChunks) collectRawChunks.push(txt);
                 return true;
               });
               const summaryTxt = extractResponseText(resJson);
@@ -1499,6 +1543,7 @@ export async function queryGroundedChatClient(params: {
                         const h = simpleHash(clean.slice(0, 260));
                         if (seenChunkHashes.has(h)) return false;
                         seenChunkHashes.add(h);
+                        if (collectRawChunks) collectRawChunks.push(clean);
                         return true;
                       });
                       const combined =
@@ -1542,12 +1587,92 @@ export async function queryGroundedChatClient(params: {
     ].join('\n');
 
     const seenChunkHashes = new Set<string>();
-    archiveVirtualSources = await executeArchiveRetrievalPass(
+    const hasModelAccess = keyPool.length > 0 || hasPasscodeProxy;
+
+    // Option 1: HyDE (Hypothetical Consultant Report + Formal Lexicon Expansion) alongside Round 1
+    let hydeSearchPromise: Promise<Source[]> = Promise.resolve([]);
+    if (runAgenticLoop && effectiveAgentic.enableHyDE && hasModelAccess) {
+      if (streamingEnabled && onStreamDelta) {
+        onStreamDelta(
+          `*Agentic HyDE (${graderModel}): translating findings into formal consultant report lexicon & searching...*`
+        );
+      }
+      hydeSearchPromise = (async () => {
+        try {
+          const hydeJson = await callAgentModel(
+            graderModel,
+            {
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: [
+                        'Translate these rough/resident radiology findings into BOTH a compact hypothetical attending report excerpt (FINDINGS + IMPRESSION terminology) AND formal medical keywords/synonyms so vector + keyword search can match gold-standard sample reports.',
+                        `SELECTED EXAM(S): ${runnableRequests.map((r) => r.notebookTitles.join(', ')).join(' | ')}`,
+                        'RAW FINDINGS:',
+                        decomposed.join('\n'),
+                      ].join('\n'),
+                    },
+                  ],
+                },
+              ],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: 'OBJECT',
+                  properties: {
+                    hypotheticalFindings: {
+                      type: 'STRING',
+                      description: '4-6 lines mimicking an attending radiologist report findings/impression.',
+                    },
+                    lexiconKeywords: {
+                      type: 'STRING',
+                      description: 'Comma-separated standard radiology synonyms and secondary signs.',
+                    },
+                  },
+                  required: ['hypotheticalFindings', 'lexiconKeywords'],
+                },
+                thinkingConfig: buildThinkingConfigForModel(graderModel, 'minimal'),
+              },
+            },
+            keyPool.length > 0,
+            hasPasscodeProxy
+          );
+          const parsedHyde = JSON.parse(extractResponseText(hydeJson) || '{}');
+          const hydeQueryText = [
+            'Retrieve sample radiology reports phrased similarly to:',
+            String(parsedHyde.hypotheticalFindings || '').trim(),
+            `Key medical terms: ${String(parsedHyde.lexiconKeywords || '').trim()}`,
+          ]
+            .filter(Boolean)
+            .join('\n');
+          if (hydeQueryText.length > 40) {
+            retrievalNoteParts.push('HyDE');
+            return await executeArchiveRetrievalPass(
+              hydeQueryText,
+              Math.max(retrievalParams.fileSearchTopK, 22),
+              'HyDE',
+              seenChunkHashes,
+              rawArchiveChunkPool
+            );
+          }
+        } catch {
+          // Graceful fallback without HyDE
+        }
+        return [];
+      })();
+    }
+
+    const r1Sources = await executeArchiveRetrievalPass(
       fsRetrievalQuery,
       retrievalParams.fileSearchTopK,
       'R1',
-      seenChunkHashes
+      seenChunkHashes,
+      rawArchiveChunkPool
     );
+    const hydeSources = await hydeSearchPromise;
+    archiveVirtualSources = [...r1Sources, ...hydeSources];
 
     if (archiveVirtualSources.length === 0 && selectedSources.length === 0) {
       throw new Error(
@@ -1555,32 +1680,23 @@ export async function queryGroundedChatClient(params: {
       );
     }
 
-    // Optional Agentic Self-Reflective Corrective Retrieval Loop (Default OFF unless toggled or "Refine retrieval" clicked)
-    if (runAgenticLoop && keyPool.length > 0) {
-      const totalExtraRounds = forceAgenticDeepen
-        ? Math.max(2, agenticCfg.maxRefinementRounds)
-        : agenticCfg.maxRefinementRounds;
-      const graderModel =
-        agenticCfg.agentModel === 'selected'
-          ? primaryModel
-          : agenticCfg.agentModel === 'auto'
-            ? 'gemini-3-flash-preview'
-            : agenticCfg.agentModel;
-
+    // Option 2: CRAG Self-Reflective Corrective Retrieval Loop
+    if (runAgenticLoop && effectiveAgentic.enableCragLoop && hasModelAccess) {
+      const totalExtraRounds = effectiveAgentic.maxRefinementRounds;
       let totalAddedPassages = 0;
       let latestReason = '';
 
       for (let round = 1; round <= totalExtraRounds; round++) {
         if (streamingEnabled && onStreamDelta) {
           onStreamDelta(
-            `*Agentic Retrieval (${graderModel}): inspecting coverage after Round ${round}...*`
+            `*Agentic CRAG (${graderModel}): inspecting coverage after Round ${round}...*`
           );
         }
 
         const previewBlock = archiveVirtualSources
           .map((s) => `[${s.title}]\n${s.content.slice(0, 2200)}`)
           .join('\n\n')
-          .slice(0, 16000);
+          .slice(0, 18000);
 
         const evalPrompt = [
           'You are a Radiology Retrieval Quality Inspector inside an agentic RAG pipeline.',
@@ -1609,8 +1725,9 @@ export async function queryGroundedChatClient(params: {
         } | null = null;
 
         try {
-          const evalJson = await executeWithKeyRotation((key) =>
-            callGeminiGenerate(key, graderModel, {
+          const evalJson = await callAgentModel(
+            graderModel,
+            {
               contents: [{ role: 'user', parts: [{ text: evalPrompt }] }],
               generationConfig: {
                 responseMimeType: 'application/json',
@@ -1639,14 +1756,15 @@ export async function queryGroundedChatClient(params: {
                 },
                 thinkingConfig: buildThinkingConfigForModel(graderModel, 'minimal'),
               },
-            })
+            },
+            keyPool.length > 0,
+            hasPasscodeProxy
           );
           const rawEval = extractResponseText(evalJson);
           if (rawEval) {
             evalResult = JSON.parse(rawEval);
           }
         } catch {
-          // Non-fatal: continue gracefully with Round 1 samples
           break;
         }
 
@@ -1658,7 +1776,7 @@ export async function queryGroundedChatClient(params: {
 
         if (suff === 'good' && !(forceAgenticDeepen && round === 1)) {
           if (round === 1) {
-            retrievalNoteParts.push(`Agentic check: Round 1 sufficient`);
+            retrievalNoteParts.push(`CRAG: sufficient`);
           }
           break;
         }
@@ -1666,7 +1784,7 @@ export async function queryGroundedChatClient(params: {
 
         if (streamingEnabled && onStreamDelta) {
           onStreamDelta(
-            `*Agentic Retrieval: gap detected (${latestReason || suff}). Running Round ${round + 1} with ${queries.length} refined queries...*`
+            `*Agentic CRAG: gap detected (${latestReason || suff}). Running Round ${round + 1} with ${queries.length} refined queries...*`
           );
         }
 
@@ -1679,8 +1797,9 @@ export async function queryGroundedChatClient(params: {
             executeArchiveRetrievalPass(
               `Find verbatim sample radiology reports matching: ${rq}`,
               boostedTopK,
-              `AgentR${round + 1}Q${qIdx + 1}`,
-              seenChunkHashes
+              `CRAG_R${round + 1}Q${qIdx + 1}`,
+              seenChunkHashes,
+              rawArchiveChunkPool
             )
           )
         );
@@ -1696,10 +1815,61 @@ export async function queryGroundedChatClient(params: {
 
       if (totalAddedPassages > 0) {
         retrievalNoteParts.push(
-          `Agentic loop added +${totalAddedPassages} passages${latestReason ? ` (${latestReason})` : ''}`
+          `CRAG +${totalAddedPassages} passages${latestReason ? ` (${latestReason})` : ''}`
         );
-      } else if (retrievalNoteParts.every((p) => !p.includes('Agentic'))) {
-        retrievalNoteParts.push('Agentic retrieval checked');
+      }
+    }
+
+    // Option 3: Whole-Report Boundary Continuity (Small-to-Big Parent Report Reconstruction)
+    if (runAgenticLoop && effectiveAgentic.enableWholeReportContinuity && rawArchiveChunkPool.length > 0) {
+      const parsedSegs = splitArchiveChunksIntoReportSegments(rawArchiveChunkPool);
+      const anchors = extractContinuationAnchors(
+        parsedSegs,
+        decomposed.join(' '),
+        4
+      );
+      const continuationChunks: string[] = [];
+
+      if (anchors.length > 0) {
+        if (streamingEnabled && onStreamDelta) {
+          onStreamDelta(
+            `*Whole-Report Continuity: stitching ${anchors.length} split report boundaries (Technique -> IMPRESSION)...*`
+          );
+        }
+        await Promise.all(
+          anchors.map((anc, aIdx) =>
+            executeArchiveRetrievalPass(
+              `Retrieve the full contiguous radiology report text (including === title header, Technique, Findings, and IMPRESSION:) containing this exact phrase:\n${anc.anchorPhrase}`,
+              10,
+              `Cont_${aIdx + 1}`,
+              seenChunkHashes,
+              continuationChunks
+            )
+          )
+        );
+      }
+
+      const stitchedReports = stitchReportSegments(
+        rawArchiveChunkPool,
+        continuationChunks
+      );
+
+      if (stitchedReports.length > 0) {
+        archiveVirtualSources = stitchedReports.map((rep, idx) => ({
+          id: `stitched_report_${idx + 1}`,
+          title: rep.title ? `Report: ${rep.title}` : `Complete Report Sample ${idx + 1}`,
+          type: 'text' as const,
+          content: rep.fullText,
+          passages: segmentSourceText(rep.fullText),
+          customInstructions: '',
+          selected: true,
+          wordCount: rep.fullText.split(/\s+/).length,
+          addedAt: new Date().toISOString(),
+        }));
+        const wholeImpCount = stitchedReports.filter((r) => r.hasHeader && r.hasImpression).length;
+        retrievalNoteParts.push(
+          `Stitched ${stitchedReports.length} reports (${wholeImpCount} complete)`
+        );
       }
     }
   }
@@ -1779,17 +1949,27 @@ export async function queryGroundedChatClient(params: {
     }
   }
 
-  // 2-Stage Adaptive Multi-Finding Hybrid RAG (Default — works across ALL rotated API keys & models):
-  // Under longContextBypassChars: lossless full context
-  // Over longContextBypassChars: Interleaved per-finding BM25 pre-filter -> parallel gemini-embedding-2 (IndexedDB cached) -> RRF + expansion
+  // Stage 4: Adaptive Multi-Finding Hybrid RAG + Optional Forced Archive Fusion + Whole-Report Budget
   const totalSelectedChars = getTotalSelectedChars(combinedSources);
+  const wholeContinuityActive = runAgenticLoop && effectiveAgentic.enableWholeReportContinuity;
+  const effectiveBypassChars = wholeContinuityActive
+    ? Math.max(retrievalParams.longContextBypassChars, 160_000)
+    : retrievalParams.longContextBypassChars;
+  const effectiveCharBudget = wholeContinuityActive
+    ? Math.max(retrievalParams.charBudget, 120_000)
+    : retrievalParams.charBudget;
+  const forceHybridFusion =
+    runAgenticLoop &&
+    effectiveAgentic.enableHybridArchiveFusion &&
+    combinedSources.length > 0;
+
   let selection: HybridSelectionResult;
 
-  if (totalSelectedChars > retrievalParams.longContextBypassChars) {
+  if (totalSelectedChars > effectiveBypassChars || forceHybridFusion) {
     const multiPre = preFilterMultiFindingCandidates({
       query: question,
       sources: combinedSources,
-      maxCandidates: retrievalParams.maxCandidates,
+      maxCandidates: Math.max(retrievalParams.maxCandidates, forceHybridFusion ? 140 : 80),
       maxSubQueries: retrievalParams.maxSubQueries,
       perFindingLexicalCap: retrievalParams.perFindingLexicalCap,
     });
@@ -1820,10 +2000,10 @@ export async function queryGroundedChatClient(params: {
         sources: combinedSources,
         subQueryEmbeddings,
         passageEmbeddings,
-        charBudget: retrievalParams.charBudget,
+        charBudget: effectiveCharBudget,
         semanticWeight: retrievalParams.semanticWeight,
         lexicalWeight: retrievalParams.lexicalWeight,
-        neighborWindow: retrievalParams.neighborWindow,
+        neighborWindow: wholeContinuityActive ? Math.max(1, retrievalParams.neighborWindow) as 0 | 1 | 2 : retrievalParams.neighborWindow,
       });
     } else {
       let queryEmbedding: number[] | null = null;
@@ -1832,7 +2012,7 @@ export async function queryGroundedChatClient(params: {
         const { candidates, distilledQuery } = preFilterLexicalCandidates({
           query: question,
           sources: combinedSources,
-          maxCandidates: retrievalParams.maxCandidates,
+          maxCandidates: Math.max(retrievalParams.maxCandidates, forceHybridFusion ? 140 : 80),
         });
         const textsToEmbed = [
           distilledQuery,
@@ -1853,18 +2033,108 @@ export async function queryGroundedChatClient(params: {
         sources: combinedSources,
         queryEmbedding,
         passageEmbeddings,
-        charBudget: retrievalParams.charBudget,
+        charBudget: effectiveCharBudget,
         semanticWeight: retrievalParams.semanticWeight,
         lexicalWeight: retrievalParams.lexicalWeight,
-        neighborWindow: retrievalParams.neighborWindow,
+        neighborWindow: wholeContinuityActive ? Math.max(1, retrievalParams.neighborWindow) as 0 | 1 | 2 : retrievalParams.neighborWindow,
       });
+    }
+
+    if (forceHybridFusion) {
+      retrievalNoteParts.push('Hybrid RRF');
     }
   } else {
     selection = selectGroundedPassages({
       query: question,
       sources: combinedSources,
-      charBudget: retrievalParams.longContextBypassChars,
+      charBudget: effectiveBypassChars,
     });
+  }
+
+  // Stage 5: Optional Listwise LLM Reranker (RankGPT precision filter)
+  if (
+    runAgenticLoop &&
+    effectiveAgentic.enableLlmReranking &&
+    selection.filteredSources.length > 4 &&
+    (getStoredApiKeys().length > 0 || isArchiveProxyConfigured())
+  ) {
+    const rankerModel =
+      effectiveAgentic.agentModel === 'selected'
+        ? primaryModel
+        : effectiveAgentic.agentModel === 'auto'
+          ? 'gemini-3-flash-preview'
+          : effectiveAgentic.agentModel;
+    if (streamingEnabled && onStreamDelta) {
+      onStreamDelta(
+        `*RankGPT Reranker (${rankerModel}): filtering ${selection.filteredSources.length} candidates...*`
+      );
+    }
+    try {
+      const capItems = selection.filteredSources.slice(0, 24);
+      const listBlock = capItems
+        .map((src, idx) => `[${idx}] (${src.title})\n${src.content.slice(0, 520)}`)
+        .join('\n\n');
+      const rerankPrompt = [
+        'You are a RankGPT Listwise Radiology Reranker.',
+        'Order the most clinically useful sample reports FIRST and exclude off-topic or pure negative hits unless needed as normal templates.',
+        `USER QUERY:\n${extractRetrievalQuery(question).slice(0, 1400)}`,
+        '',
+        'CANDIDATE PASSAGES:',
+        listBlock,
+        '',
+        'Return JSON with "keepIndices" (best indices first, keep at least 6 if available) and "droppedSummary".',
+      ].join('\n');
+      const hasKeys = getStoredApiKeys().length > 0;
+      const allowProxy = isArchiveProxyConfigured();
+      const rerankJson = await callAgentModel(
+        rankerModel,
+        {
+          contents: [{ role: 'user', parts: [{ text: rerankPrompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: 'OBJECT',
+              properties: {
+                keepIndices: {
+                  type: 'ARRAY',
+                  items: { type: 'INTEGER' },
+                },
+                droppedSummary: { type: 'STRING' },
+              },
+              required: ['keepIndices'],
+            },
+            thinkingConfig: buildThinkingConfigForModel(rankerModel, 'minimal'),
+          },
+        },
+        hasKeys,
+        allowProxy
+      );
+      const parsedRank = JSON.parse(extractResponseText(rerankJson) || '{}');
+      const indices: number[] = Array.isArray(parsedRank.keepIndices)
+        ? parsedRank.keepIndices.filter(
+            (n: unknown): n is number =>
+              typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < capItems.length
+          )
+        : [];
+      const dedupedIndices = Array.from(new Set(indices));
+      if (dedupedIndices.length >= Math.min(4, capItems.length)) {
+        const reordered = dedupedIndices.map((i) => capItems[i]);
+        const keptSet = new Set(dedupedIndices);
+        // Preserve minimum floor of 6 sources if too many dropped
+        if (reordered.length < Math.min(6, capItems.length)) {
+          for (let i = 0; i < capItems.length && reordered.length < 6; i++) {
+            if (!keptSet.has(i)) reordered.push(capItems[i]);
+          }
+        }
+        selection = {
+          ...selection,
+          filteredSources: reordered,
+        };
+        retrievalNoteParts.push(`RankGPT kept ${reordered.length}/${capItems.length}`);
+      }
+    } catch {
+      // Non-fatal: keep RRF order if reranker fails
+    }
   }
 
   const sourceContextBlock = buildSourceContextBlock(selection.filteredSources);
@@ -2006,9 +2276,94 @@ export async function queryGroundedChatClient(params: {
       synthesisForcedKey
     );
 
-    const answerText = extractResponseText(responseJson);
+    let answerText = extractResponseText(responseJson);
     if (!answerText) {
       throw new Error('Gemini returned an empty answer. Please try asking again.');
+    }
+
+    // Stage 6: Optional Post-Draft Self-RAG Verification Hop
+    if (
+      runAgenticLoop &&
+      effectiveAgentic.enablePostDraftSelfRag &&
+      (getStoredApiKeys().length > 0 || isArchiveProxyConfigured())
+    ) {
+      const verifierModel =
+        effectiveAgentic.agentModel === 'selected'
+          ? primaryModel
+          : effectiveAgentic.agentModel === 'auto'
+            ? 'gemini-3-flash-preview'
+            : effectiveAgentic.agentModel;
+      try {
+        const selfRagCheck = await callAgentModel(
+          verifierModel,
+          {
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: [
+                      'Verify this drafted radiology response against the user prompt.',
+                      'Check if EVERY raw finding was included and refined, whether IMPRESSION is present, and whether "Attending Feedback & Teaching Points" was included if requested.',
+                      `USER PROMPT:\n${question.slice(0, 3000)}`,
+                      '',
+                      `DRAFTED OUTPUT:\n${answerText.slice(0, 9000)}`,
+                    ].join('\n'),
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: 'OBJECT',
+                properties: {
+                  needsCorrection: { type: 'BOOLEAN' },
+                  gapNote: { type: 'STRING' },
+                },
+                required: ['needsCorrection', 'gapNote'],
+              },
+              thinkingConfig: buildThinkingConfigForModel(verifierModel, 'minimal'),
+            },
+          },
+          getStoredApiKeys().length > 0,
+          isArchiveProxyConfigured()
+        );
+        const parsedCheck = JSON.parse(extractResponseText(selfRagCheck) || '{}');
+        if (parsedCheck.needsCorrection && parsedCheck.gapNote) {
+          if (streamingEnabled && onStreamDelta) {
+            onStreamDelta(
+              `${answerText}\n\n---\n*Self-RAG Verification: correcting (${parsedCheck.gapNote})...*`
+            );
+          }
+          const repairRes = await generateWithResilience(
+            {
+              systemInstruction: { parts: [{ text: systemInstructionText }] },
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: `${userPrompt}\n\nPREVIOUS DRAFT HAD THIS GAP: ${parsedCheck.gapNote}\n\nRegenerate the complete polished response fixing this gap strictly.`,
+                    },
+                  ],
+                },
+              ],
+            },
+            {},
+            synthesisForcedKey
+          );
+          const repaired = extractResponseText(repairRes.json);
+          if (repaired) {
+            answerText = repaired;
+            retrievalNoteParts.push(`Self-RAG polished (${parsedCheck.gapNote})`);
+          }
+        } else {
+          retrievalNoteParts.push('Self-RAG verified');
+        }
+      } catch {
+        // Non-fatal: return verified Round 1 draft
+      }
     }
 
     return {

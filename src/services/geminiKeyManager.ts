@@ -130,15 +130,27 @@ const STORAGE_KEYS = {
 };
 
 export interface AgenticRetrievalConfig {
-  enabled: boolean;
+  enabled: boolean; // Default OFF
   agentModel: string; // 'auto' | 'selected' | explicit Gemini model ID
   maxRefinementRounds: 1 | 2;
+  enableHyDE: boolean; // Hypothetical consultant report + lexicon query expansion
+  enableWholeReportContinuity: boolean; // Report boundary stitching + continuation re-fetch + wider 180k context
+  enableHybridArchiveFusion: boolean; // Client BM25 + Synonym Bridge + gemini-embedding-2 + RRF over File Search pools
+  enableLlmReranking: boolean; // Listwise RankGPT-style joint candidate screening
+  enableCragLoop: boolean; // Pre-draft CRAG gap evaluation & corrective query loop
+  enablePostDraftSelfRag: boolean; // Post-draft verification against findings + optional repair hop
 }
 
 export const DEFAULT_AGENTIC_RETRIEVAL: AgenticRetrievalConfig = {
   enabled: false,
   agentModel: 'auto',
   maxRefinementRounds: 1,
+  enableHyDE: true,
+  enableWholeReportContinuity: true,
+  enableHybridArchiveFusion: true,
+  enableLlmReranking: true,
+  enableCragLoop: true,
+  enablePostDraftSelfRag: false,
 };
 
 export const DEFAULT_ARCHIVE_PROXY_URL =
@@ -597,6 +609,12 @@ export function getAgenticRetrievalConfig(): AgenticRetrievalConfig {
           ? parsed.agentModel.trim()
           : 'auto',
       maxRefinementRounds: parsed.maxRefinementRounds === 2 ? 2 : 1,
+      enableHyDE: parsed.enableHyDE !== false,
+      enableWholeReportContinuity: parsed.enableWholeReportContinuity !== false,
+      enableHybridArchiveFusion: parsed.enableHybridArchiveFusion !== false,
+      enableLlmReranking: parsed.enableLlmReranking !== false,
+      enableCragLoop: parsed.enableCragLoop !== false,
+      enablePostDraftSelfRag: Boolean(parsed.enablePostDraftSelfRag),
     };
   } catch {
     return { ...DEFAULT_AGENTIC_RETRIEVAL };
@@ -611,6 +629,12 @@ export function saveAgenticRetrievalConfig(config: AgenticRetrievalConfig): void
         enabled: Boolean(config.enabled),
         agentModel: config.agentModel.trim() || 'auto',
         maxRefinementRounds: config.maxRefinementRounds === 2 ? 2 : 1,
+        enableHyDE: Boolean(config.enableHyDE),
+        enableWholeReportContinuity: Boolean(config.enableWholeReportContinuity),
+        enableHybridArchiveFusion: Boolean(config.enableHybridArchiveFusion),
+        enableLlmReranking: Boolean(config.enableLlmReranking),
+        enableCragLoop: Boolean(config.enableCragLoop),
+        enablePostDraftSelfRag: Boolean(config.enablePostDraftSelfRag),
       })
     );
   } catch {
