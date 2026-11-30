@@ -125,7 +125,20 @@ const STORAGE_KEYS = {
   VISUAL_PDF_ENABLED: 'sourcenotebook_visual_pdf_enabled_v1',
   STREAMING_ENABLED: 'sourcenotebook_streaming_enabled_v1',
   RETRIEVAL_TUNING: 'sourcenotebook_retrieval_tuning_v1',
+  AGENTIC_RETRIEVAL: 'sourcenotebook_agentic_retrieval_v1',
   ARCHIVE_PROXY: 'sourcenotebook_archive_proxy_v1',
+};
+
+export interface AgenticRetrievalConfig {
+  enabled: boolean;
+  agentModel: string; // 'auto' | 'selected' | explicit Gemini model ID
+  maxRefinementRounds: 1 | 2;
+}
+
+export const DEFAULT_AGENTIC_RETRIEVAL: AgenticRetrievalConfig = {
+  enabled: false,
+  agentModel: 'auto',
+  maxRefinementRounds: 1,
 };
 
 export const DEFAULT_ARCHIVE_PROXY_URL =
@@ -570,6 +583,39 @@ export function resetRetrievalTuningConfig(): RetrievalTuningConfig {
   const fresh = { ...DEFAULT_RETRIEVAL_TUNING };
   saveRetrievalTuningConfig(fresh);
   return fresh;
+}
+
+export function getAgenticRetrievalConfig(): AgenticRetrievalConfig {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.AGENTIC_RETRIEVAL);
+    if (!raw) return { ...DEFAULT_AGENTIC_RETRIEVAL };
+    const parsed = JSON.parse(raw) as Partial<AgenticRetrievalConfig>;
+    return {
+      enabled: Boolean(parsed.enabled),
+      agentModel:
+        typeof parsed.agentModel === 'string' && parsed.agentModel.trim()
+          ? parsed.agentModel.trim()
+          : 'auto',
+      maxRefinementRounds: parsed.maxRefinementRounds === 2 ? 2 : 1,
+    };
+  } catch {
+    return { ...DEFAULT_AGENTIC_RETRIEVAL };
+  }
+}
+
+export function saveAgenticRetrievalConfig(config: AgenticRetrievalConfig): void {
+  try {
+    window.localStorage.setItem(
+      STORAGE_KEYS.AGENTIC_RETRIEVAL,
+      JSON.stringify({
+        enabled: Boolean(config.enabled),
+        agentModel: config.agentModel.trim() || 'auto',
+        maxRefinementRounds: config.maxRefinementRounds === 2 ? 2 : 1,
+      })
+    );
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function getArchiveProxyConfig(): ArchiveProxyConfig {

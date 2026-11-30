@@ -17,9 +17,15 @@ import type {
   Source,
 } from '../types/notebook';
 import { ARCHIVE_SHARD_STORES } from '../data/archiveStores';
+import {
+  BUILTIN_NOTEBOOK_CATALOG,
+  buildCombinedArchivePlan,
+  type NotebookCategory,
+} from '../data/notebookCatalog';
 import { SourceViewer } from './SourceViewer';
 
 interface SourcesPanelProps {
+  activeNotebookId?: string;
   notebookTitle?: string;
   reportCount?: number;
   sources: Source[];
@@ -31,6 +37,8 @@ interface SourcesPanelProps {
   showArchiveToggle?: boolean;
   onToggleArchiveEnabled?: (enabled: boolean) => void;
   onChangeArchiveModality?: (modality: ArchiveModalityFilter) => void;
+  onToggleExtraNotebook?: (notebookId: string) => void;
+  onClearExtraNotebooks?: () => void;
   onInspectSource: (sourceId: string | null) => void;
   onToggleSource: (sourceId: string) => void;
   onToggleAllSources: (selected: boolean) => void;
@@ -48,6 +56,7 @@ function SourceTypeIcon({ type }: { type: Source['type'] }) {
 }
 
 export function SourcesPanel({
+  activeNotebookId = 'nb-mri-knee',
   notebookTitle = 'Specialty Archive',
   reportCount = 0,
   sources,
@@ -59,12 +68,16 @@ export function SourcesPanel({
   showArchiveToggle = false,
   onToggleArchiveEnabled,
   onChangeArchiveModality,
+  onToggleExtraNotebook,
+  onClearExtraNotebooks,
   onInspectSource,
   onToggleSource,
   onToggleAllSources,
   onCollapsePanel,
 }: SourcesPanelProps) {
   const [filterQuery, setFilterQuery] = useState('');
+  const [extraSearch, setExtraSearch] = useState('');
+  const [extraCategory, setExtraCategory] = useState<'ALL' | NotebookCategory>('ALL');
 
   const inspectedSource = inspectedSourceId
     ? sources.find((s) => s.id === inspectedSourceId) ?? null
@@ -94,9 +107,41 @@ export function SourcesPanel({
       )
     : sources;
 
-  const matchedStores = archiveMode?.storeIds?.length
-    ? ARCHIVE_SHARD_STORES.filter((s) => archiveMode.storeIds?.includes(s.id))
-    : ARCHIVE_SHARD_STORES;
+  const extraIds = archiveMode?.extraNotebookIds ?? [];
+  const combinedPlan = buildCombinedArchivePlan(activeNotebookId, extraIds);
+  const displayReportCount =
+    archiveMode?.enabled ? combinedPlan.totalReports : reportCount;
+  const matchedStores = archiveMode?.enabled
+    ? ARCHIVE_SHARD_STORES.filter((s) => combinedPlan.allStoreIds.includes(s.id))
+    : archiveMode?.storeIds?.length
+      ? ARCHIVE_SHARD_STORES.filter((s) => archiveMode.storeIds?.includes(s.id))
+      : ARCHIVE_SHARD_STORES;
+
+  const extraSelectedSet = new Set(extraIds);
+  const primaryCat =
+    BUILTIN_NOTEBOOK_CATALOG.find((n) => n.id === activeNotebookId)?.category ?? 'MRI';
+  const availableExtraNotebooks = BUILTIN_NOTEBOOK_CATALOG.filter(
+    (n) => n.id !== activeNotebookId
+  )
+    .filter((n) => (extraCategory === 'ALL' ? true : n.category === extraCategory))
+    .filter((n) => {
+      const q = extraSearch.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        n.title.toLowerCase().includes(q) ||
+        n.category.toLowerCase().includes(q) ||
+        n.summary.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      const aChecked = extraSelectedSet.has(a.id) ? 0 : 1;
+      const bChecked = extraSelectedSet.has(b.id) ? 0 : 1;
+      if (aChecked !== bChecked) return aChecked - bChecked;
+      const aSameCat = a.category === primaryCat ? 0 : 1;
+      const bSameCat = b.category === primaryCat ? 0 : 1;
+      if (aSameCat !== bSameCat) return aSameCat - bSameCat;
+      return 0;
+    });
 
   return (
     <aside
@@ -107,9 +152,12 @@ export function SourcesPanel({
       <div className="px-4 py-3.5 border-b border-slate-100 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-baseline gap-2 min-w-0">
           <h2 className="text-[15px] font-semibold text-slate-900">Sources</h2>
-          {reportCount > 0 && (
-            <span className="text-xs text-[#1A73E8] font-medium tabular-nums">
-              {reportCount.toLocaleString()} reports
+          {displayReportCount > 0 && (
+            <span className="text-xs text-[#1A73E8] font-medium tabular-nums truncate">
+              {displayReportCount.toLocaleString()} reports
+              {combinedPlan.combinedNotebooks.length > 1
+                ? ` (${combinedPlan.combinedNotebooks.length} notebooks)`
+                : ''}
             </span>
           )}
         </div>
@@ -238,24 +286,120 @@ export function SourcesPanel({
                 <Database className="w-4 h-4 text-[#1A73E8] shrink-0 mt-0.5" />
                 <div className="min-w-0">
                   <p className="text-[13px] font-semibold text-slate-900">
-                    {notebookTitle}
+                    {combinedPlan.combinedNotebooks.length > 1
+                      ? `${notebookTitle} + ${combinedPlan.combinedNotebooks.length - 1} combined`
+                      : notebookTitle}
                   </p>
                   <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                    <strong>All {reportCount.toLocaleString()} reports</strong> from your complete archive.db are indexed and isolated strictly to this exam—nothing excluded or sampled.
+                    <strong>All {displayReportCount.toLocaleString()} reports</strong> across{' '}
+                    {combinedPlan.combinedNotebooks.length === 1
+                      ? 'this complete archive.db study'
+                      : `${combinedPlan.combinedNotebooks.length} combined specialty notebooks`}{' '}
+                    are indexed and scoped strictly — nothing excluded or sampled.
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5 text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200/80 rounded-lg px-2.5 py-1.5">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                <span>
-                  Isolated via File Search{' '}
+              <div className="flex items-start gap-1.5 text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200/80 rounded-lg px-2.5 py-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                <span className="break-all">
+                  Scoped via File Search{' '}
                   <code className="font-mono text-[10.5px]">
-                    {archiveMode.metadataFilter || 'exact study store'}
+                    {combinedPlan.combinedFilterDisplay}
                   </code>
                 </span>
               </div>
             </div>
+
+            {/* Combine Extra Notebooks Selector */}
+            {onToggleExtraNotebook && (
+              <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-800">
+                      Combine Extra Notebooks
+                    </p>
+                    <p className="text-[10.5px] text-slate-500">
+                      Check any additional notebooks to search together
+                    </p>
+                  </div>
+                  {extraIds.length > 0 && onClearExtraNotebooks && (
+                    <button
+                      type="button"
+                      onClick={onClearExtraNotebooks}
+                      className="text-[11px] font-medium text-[#1A73E8] hover:underline shrink-0"
+                    >
+                      Clear ({extraIds.length})
+                    </button>
+                  )}
+                </div>
+
+                <div className="relative">
+                  <Search
+                    className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={extraSearch}
+                    onChange={(e) => setExtraSearch(e.target.value)}
+                    placeholder="Filter 39 other notebooks..."
+                    aria-label="Filter extra notebooks to combine"
+                    className="w-full h-7.5 pl-7.5 pr-2.5 text-[11.5px] bg-slate-50 border border-slate-200 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-[#1A73E8]"
+                  />
+                </div>
+
+                <div className="flex flex-wrap gap-1">
+                  {(['ALL', 'MRI', 'CT', 'US', 'X-Ray', 'Other'] as const).map((cat) => {
+                    const active = extraCategory === cat;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setExtraCategory(cat)}
+                        className={`px-2 py-0.5 text-[10px] font-medium rounded-md border transition-colors ${
+                          active
+                            ? 'bg-[#E8F0FE] text-[#1A73E8] border-[#1A73E8]/40 font-semibold'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {cat === 'ALL' ? 'All' : cat}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <ul className="max-h-56 overflow-y-auto notebook-scroll divide-y divide-slate-100 border border-slate-100 rounded-lg">
+                  {availableExtraNotebooks.map((nb) => {
+                    const checked = extraSelectedSet.has(nb.id);
+                    return (
+                      <li key={nb.id}>
+                        <label
+                          className={`flex items-center gap-2 px-2.5 py-2 cursor-pointer transition-colors ${
+                            checked ? 'bg-[#F4F8FE]' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => onToggleExtraNotebook(nb.id)}
+                            className="w-3.5 h-3.5 rounded border-slate-300 accent-[#1A73E8] shrink-0"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[12px] font-medium text-slate-800 truncate">
+                              {nb.title}
+                            </p>
+                            <p className="text-[10px] text-slate-500 tabular-nums">
+                              {nb.category} · {nb.reportCount.toLocaleString()} reports
+                            </p>
+                          </div>
+                        </label>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <p className="px-1 text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">

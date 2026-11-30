@@ -3,6 +3,9 @@ import { Sparkles, X } from 'lucide-react';
 import { ModelSelector } from './ModelSelector';
 import { RetrievalSpectrumSection } from './RetrievalSpectrumSection';
 import {
+  AVAILABLE_MODELS,
+  AgenticRetrievalConfig,
+  getAgenticRetrievalConfig,
   getAutoModelFallback,
   getFileSearchCitationsEnabled,
   getRetrievalEngine,
@@ -12,6 +15,7 @@ import {
   getVisualPdfEnabled,
   RetrievalEngineOption,
   RetrievalTuningConfig,
+  saveAgenticRetrievalConfig,
   saveAutoModelFallback,
   saveFileSearchCitationsEnabled,
   saveRetrievalEngine,
@@ -42,6 +46,9 @@ export function ConfigureChatModal({ isOpen, onClose }: ConfigureChatModalProps)
   const [retrievalTuning, setRetrievalTuning] = useState<RetrievalTuningConfig>(
     getRetrievalTuningConfig()
   );
+  const [agenticCfg, setAgenticCfg] = useState<AgenticRetrievalConfig>(
+    getAgenticRetrievalConfig()
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -52,6 +59,7 @@ export function ConfigureChatModal({ isOpen, onClose }: ConfigureChatModalProps)
     setStyleModeCitations(getStyleModeCitationsEnabled());
     setVisualPdfEnabled(getVisualPdfEnabled());
     setRetrievalTuning(getRetrievalTuningConfig());
+    setAgenticCfg(getAgenticRetrievalConfig());
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -181,6 +189,93 @@ export function ConfigureChatModal({ isOpen, onClose }: ConfigureChatModalProps)
                   saveRetrievalTuningConfig(next);
                 }}
               />
+
+              {/* Optional Agentic Retrieval System */}
+              <div className="p-3 rounded-xl border border-slate-200 bg-white space-y-2.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-800">
+                      Optional Agentic Retrieval Inspector (Default OFF)
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+                      Evaluates Round 1 retrieved samples against your findings; if coverage or terminology looks weak, expands resident phrasing into consultant queries and runs corrective re-retrieval before answering.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Enable Agentic Retrieval Inspector"
+                    checked={agenticCfg.enabled}
+                    onChange={(e) => {
+                      const next: AgenticRetrievalConfig = {
+                        ...agenticCfg,
+                        enabled: e.target.checked,
+                      };
+                      setAgenticCfg(next);
+                      saveAgenticRetrievalConfig(next);
+                    }}
+                    className="w-4 h-4 mt-0.5 rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8] shrink-0 cursor-pointer"
+                  />
+                </div>
+
+                {agenticCfg.enabled && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-100">
+                    <label className="block text-[11px] text-slate-700 space-y-1">
+                      <span className="font-medium text-slate-600 block">
+                        Inspector &amp; Query Agent Model
+                      </span>
+                      <select
+                        value={agenticCfg.agentModel}
+                        onChange={(e) => {
+                          const next: AgenticRetrievalConfig = {
+                            ...agenticCfg,
+                            agentModel: e.target.value,
+                          };
+                          setAgenticCfg(next);
+                          saveAgenticRetrievalConfig(next);
+                        }}
+                        className="w-full h-8 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-[#1A73E8]"
+                      >
+                        <option value="auto">Auto (Fast Flash Grader)</option>
+                        <option value="selected">Match Active Reasoning Model</option>
+                        {AVAILABLE_MODELS.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="text-[11px] text-slate-700 space-y-1">
+                      <span className="font-medium text-slate-600 block">
+                        Max Corrective Rounds
+                      </span>
+                      <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-lg">
+                        {([1, 2] as const).map((rounds) => (
+                          <button
+                            key={rounds}
+                            type="button"
+                            onClick={() => {
+                              const next: AgenticRetrievalConfig = {
+                                ...agenticCfg,
+                                maxRefinementRounds: rounds,
+                              };
+                              setAgenticCfg(next);
+                              saveAgenticRetrievalConfig(next);
+                            }}
+                            className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
+                              agenticCfg.maxRefinementRounds === rounds
+                                ? 'bg-white text-[#1A73E8] shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            {rounds === 1 ? '1 Extra Round' : '2 Deep Rounds'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <div className="pt-2 border-t border-slate-200/70 space-y-1.5">
                 <p className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">

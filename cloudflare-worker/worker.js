@@ -158,7 +158,7 @@ async function handleArchiveRetrieve(request, env, headers) {
     return jsonResponse({ error: { message: 'Invalid JSON body.' } }, 400, headers);
   }
 
-  const requests = Array.isArray(body?.requests) ? body.requests.slice(0, 6) : [];
+  const requests = Array.isArray(body?.requests) ? body.requests.slice(0, 12) : [];
   if (requests.length === 0) {
     return jsonResponse({ error: { message: 'requests array is required.' } }, 400, headers);
   }

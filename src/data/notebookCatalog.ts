@@ -1050,3 +1050,98 @@ export function instantiateCatalogNotebooks(): Notebook[] {
 export async function loadBuiltinNotebookSources(_notebookId: string): Promise<Source[]> {
   return [];
 }
+
+export interface CombinedArchiveRequestTarget {
+  storeId: string;
+  metadataFilter: string;
+  notebookIds: string[];
+  notebookTitles: string[];
+}
+
+export interface CombinedArchivePlan {
+  combinedNotebooks: BuiltinNotebookMeta[];
+  totalReports: number;
+  combinedFilterDisplay: string;
+  requests: CombinedArchiveRequestTarget[];
+  allStoreIds: string[];
+}
+
+/**
+ * Combines a primary specialty notebook with any user-selected extra notebooks
+ * into an optimized parallel File Search retrieval plan across the 9 v2 stores.
+ */
+export function buildCombinedArchivePlan(
+  primaryNotebookId: string,
+  extraNotebookIds: string[] = []
+): CombinedArchivePlan {
+  const byId = new Map(BUILTIN_NOTEBOOK_CATALOG.map((m) => [m.id, m]));
+  const seenIds = new Set<string>();
+  const combinedNotebooks: BuiltinNotebookMeta[] = [];
+
+  for (const id of [primaryNotebookId, ...extraNotebookIds]) {
+    if (!id || seenIds.has(id)) continue;
+    const meta = byId.get(id);
+    if (meta) {
+      seenIds.add(id);
+      combinedNotebooks.push(meta);
+    }
+  }
+
+  if (combinedNotebooks.length === 0 && BUILTIN_NOTEBOOK_CATALOG[0]) {
+    combinedNotebooks.push(BUILTIN_NOTEBOOK_CATALOG[0]);
+  }
+
+  const totalReports = combinedNotebooks.reduce((sum, nb) => sum + nb.reportCount, 0);
+  const combinedFilterDisplay = combinedNotebooks
+    .map((nb) => nb.defaultArchiveMode.metadataFilter || `notebook = "${nb.id}"`)
+    .join(' OR ');
+
+  const allStoreSet = new Set<string>();
+  const atomicRequests: CombinedArchiveRequestTarget[] = [];
+
+  for (const nb of combinedNotebooks) {
+    const stores = nb.defaultArchiveMode.storeIds ?? [];
+    const filter = nb.defaultArchiveMode.metadataFilter || `notebook = "${nb.id}"`;
+    for (const storeId of stores) {
+      allStoreSet.add(storeId);
+      atomicRequests.push({
+        storeId,
+        metadataFilter: filter,
+        notebookIds: [nb.id],
+        notebookTitles: [nb.title],
+      });
+    }
+  }
+
+  // Keep per-notebook requests separated when <= 12 so larger notebooks cannot crowd out smaller ones;
+  // when combining many notebooks (>12 pairs), merge filters per store using OR (max 9 store requests).
+  let requests = atomicRequests;
+  if (atomicRequests.length > 12) {
+    const byStore = new Map<string, { filters: Set<string>; ids: Set<string>; titles: Set<string> }>();
+    for (const req of atomicRequests) {
+      const bucket = byStore.get(req.storeId) ?? {
+        filters: new Set<string>(),
+        ids: new Set<string>(),
+        titles: new Set<string>(),
+      };
+      bucket.filters.add(req.metadataFilter);
+      req.notebookIds.forEach((id) => bucket.ids.add(id));
+      req.notebookTitles.forEach((t) => bucket.titles.add(t));
+      byStore.set(req.storeId, bucket);
+    }
+    requests = Array.from(byStore.entries()).map(([storeId, bucket]) => ({
+      storeId,
+      metadataFilter: Array.from(bucket.filters).join(' OR '),
+      notebookIds: Array.from(bucket.ids),
+      notebookTitles: Array.from(bucket.titles),
+    }));
+  }
+
+  return {
+    combinedNotebooks,
+    totalReports,
+    combinedFilterDisplay,
+    requests,
+    allStoreIds: Array.from(allStoreSet),
+  };
+}

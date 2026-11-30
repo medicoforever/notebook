@@ -18,6 +18,7 @@ const IDB_WORKSPACE_KEY = 'workspace_v3';
 
 export interface PersistedNotebookUserState {
   messages: ChatMessage[];
+  extraNotebookIds?: string[];
   updatedAt?: string;
 }
 
@@ -69,9 +70,11 @@ export function extractWorkspaceV3(
 ): PersistedWorkspaceV3 {
   const byNotebookId: Record<string, PersistedNotebookUserState> = {};
   for (const nb of notebooks) {
-    if (nb.messages.length > 0) {
+    const extras = nb.archiveMode?.extraNotebookIds ?? [];
+    if (nb.messages.length > 0 || extras.length > 0) {
       byNotebookId[nb.id] = {
         messages: nb.messages,
+        ...(extras.length > 0 ? { extraNotebookIds: extras } : {}),
         updatedAt: nb.updatedAt,
       };
     }
@@ -93,10 +96,19 @@ export function mergeCatalogWithWorkspace(
   const merged = baseNotebooks.map((nb) => {
     const saved = byId[nb.id];
     if (!saved) return nb;
+    const savedExtras = Array.isArray(saved.extraNotebookIds)
+      ? saved.extraNotebookIds.filter((eid) => typeof eid === 'string' && eid !== nb.id && validIds.has(eid))
+      : [];
     return {
       ...nb,
       messages: Array.isArray(saved.messages) ? saved.messages : [],
       customInstructions: { ...LOCKED_CUSTOM_INSTRUCTIONS },
+      archiveMode: nb.archiveMode
+        ? {
+            ...nb.archiveMode,
+            ...(savedExtras.length > 0 ? { extraNotebookIds: savedExtras } : {}),
+          }
+        : undefined,
       updatedAt: saved.updatedAt ?? nb.updatedAt,
     };
   });

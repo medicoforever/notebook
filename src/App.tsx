@@ -4,7 +4,10 @@ import { ChatPanel } from './components/ChatPanel';
 import { ConfigureChatModal } from './components/ConfigureChatModal';
 import { SourcesPanel } from './components/SourcesPanel';
 import { TopBar } from './components/TopBar';
-import { LOCKED_CUSTOM_INSTRUCTIONS } from './data/notebookCatalog';
+import {
+  buildCombinedArchivePlan,
+  LOCKED_CUSTOM_INSTRUCTIONS,
+} from './data/notebookCatalog';
 import type {
   ActiveCitationFocus,
   ArchiveModalityFilter,
@@ -209,7 +212,11 @@ export default function App() {
 
   const executeGroundedQuery = async (
     rawUserQuestion: string,
-    priorMessages: ChatMessage[]
+    priorMessages: ChatMessage[],
+    options?: {
+      forceAgenticDeepen?: boolean;
+      previousWeakAnswer?: string;
+    }
   ) => {
     const selectedSources = activeNotebook.sources.filter((s) => s.selected);
     const archiveEnabled = Boolean(activeNotebook.archiveMode?.enabled);
@@ -236,6 +243,9 @@ export default function App() {
         customInstructions: { ...LOCKED_CUSTOM_INSTRUCTIONS },
         history: historyPayload,
         archiveMode: activeNotebook.archiveMode,
+        primaryNotebookId: activeNotebook.id,
+        forceAgenticDeepen: options?.forceAgenticDeepen,
+        previousWeakAnswer: options?.previousWeakAnswer,
         onStreamDelta: (partialText) => setStreamingContent(partialText),
       });
 
@@ -250,6 +260,7 @@ export default function App() {
         passagesUsed: data.passagesUsed,
         totalPassages: data.totalPassages,
         modelUsed: data.modelUsed,
+        retrievalNote: data.retrievalNote,
         createdAt: new Date().toISOString(),
       };
 
@@ -312,8 +323,61 @@ export default function App() {
     );
   };
 
+  const handleRefineRetrieval = (assistantMsgId: string) => {
+    if (isSending) return;
+    const idx = activeNotebook.messages.findIndex((m) => m.id === assistantMsgId);
+    if (idx <= 0) return;
+    const targetAssistantMsg = activeNotebook.messages[idx];
+    const precedingUserMsg = activeNotebook.messages[idx - 1];
+    if (!precedingUserMsg || precedingUserMsg.role !== 'user') return;
+
+    const withoutOldAssistant = activeNotebook.messages.filter(
+      (m) => m.id !== assistantMsgId
+    );
+    updateActiveNotebook((nb) => ({
+      ...nb,
+      messages: withoutOldAssistant,
+    }));
+    void executeGroundedQuery(precedingUserMsg.content, activeNotebook.messages.slice(0, idx - 1), {
+      forceAgenticDeepen: true,
+      previousWeakAnswer: targetAssistantMsg.content,
+    });
+  };
+
   const handleClearChat = () => {
     updateActiveNotebook((nb) => ({ ...nb, messages: [] }));
+  };
+
+  const handleToggleExtraNotebook = (extraNotebookId: string) => {
+    if (extraNotebookId === activeNotebook.id) return;
+    updateActiveNotebook((nb) => {
+      const currentExtras = nb.archiveMode?.extraNotebookIds ?? [];
+      const exists = currentExtras.includes(extraNotebookId);
+      const nextExtras = exists
+        ? currentExtras.filter((id) => id !== extraNotebookId)
+        : [...currentExtras, extraNotebookId];
+      return {
+        ...nb,
+        archiveMode: {
+          ...nb.archiveMode,
+          enabled: nb.archiveMode?.enabled ?? true,
+          modalityFilter: nb.archiveMode?.modalityFilter ?? 'auto',
+          extraNotebookIds: nextExtras,
+        },
+      };
+    });
+  };
+
+  const handleClearExtraNotebooks = () => {
+    updateActiveNotebook((nb) => ({
+      ...nb,
+      archiveMode: {
+        ...nb.archiveMode,
+        enabled: nb.archiveMode?.enabled ?? true,
+        modalityFilter: nb.archiveMode?.modalityFilter ?? 'auto',
+        extraNotebookIds: [],
+      },
+    }));
   };
 
   const handleToggleArchiveEnabled = (enabled: boolean) => {
@@ -358,6 +422,11 @@ export default function App() {
     }
   };
 
+  const combinedPlan = buildCombinedArchivePlan(
+    activeNotebook.id,
+    activeNotebook.archiveMode?.extraNotebookIds ?? []
+  );
+
   return (
     <div className="h-dvh flex flex-col bg-[#F6F8FC] overflow-hidden">
       <TopBar
@@ -387,7 +456,7 @@ export default function App() {
                 : 'text-slate-600'
             }`}
           >
-            Sources ({(activeNotebook.reportCount ?? 0).toLocaleString()})
+            Sources ({combinedPlan.totalReports.toLocaleString()})
           </button>
           <button
             type="button"
@@ -415,6 +484,7 @@ export default function App() {
             } lg:block lg:w-[340px] xl:w-[370px] shrink-0 h-full min-h-0`}
           >
             <SourcesPanel
+              activeNotebookId={activeNotebook.id}
               notebookTitle={activeNotebook.title}
               reportCount={activeNotebook.reportCount ?? 0}
               sources={activeNotebook.sources}
@@ -424,6 +494,8 @@ export default function App() {
               archiveMode={activeNotebook.archiveMode}
               onToggleArchiveEnabled={handleToggleArchiveEnabled}
               onChangeArchiveModality={handleChangeArchiveModality}
+              onToggleExtraNotebook={handleToggleExtraNotebook}
+              onClearExtraNotebooks={handleClearExtraNotebooks}
               onInspectSource={handleInspectSource}
               onToggleSource={handleToggleSource}
               onToggleAllSources={handleToggleAllSources}
@@ -447,6 +519,7 @@ export default function App() {
             onExpandSidebar={() => setIsSidebarCollapsed(false)}
             onSendMessage={handleSendMessage}
             onRetryLastError={handleRetryLastError}
+            onRefineRetrieval={handleRefineRetrieval}
             onClearChat={handleClearChat}
             onOpenConfigureChat={() => setIsConfigureChatOpen(true)}
             onSelectCitation={handleSelectCitation}

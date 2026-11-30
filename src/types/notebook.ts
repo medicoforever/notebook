@@ -62,6 +62,7 @@ export interface ChatMessage {
   passagesUsed?: number;
   totalPassages?: number;
   modelUsed?: string;
+  retrievalNote?: string;
   createdAt: string;
   error?: string;
 }
@@ -73,6 +74,7 @@ export interface ArchiveModeConfig {
   modalityFilter: ArchiveModalityFilter;
   storeIds?: string[];
   metadataFilter?: string;
+  extraNotebookIds?: string[];
 }
 
 export interface Notebook {

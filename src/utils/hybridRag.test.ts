@@ -12,6 +12,7 @@ import {
 } from './hybridRag';
 import { DEFAULT_RETRIEVAL_TUNING } from '../services/geminiKeyManager';
 import { selectArchiveStoresForQuery } from '../data/archiveStores';
+import { buildCombinedArchivePlan, BUILTIN_NOTEBOOK_CATALOG } from '../data/notebookCatalog';
 import type { Source } from '../types/notebook';
 
 function makeSource(id: string, title: string, texts: string[]): Source {
@@ -208,4 +209,17 @@ test('selectArchiveStoresForQuery routes MRI, CT, and US queries to matching arc
     2
   );
   assert.equal(usPelvis[0].id, 'k7_us_obs_pelvis');
+});
+
+test('buildCombinedArchivePlan merges multi-notebook selections and compacts >12 pairs via OR filters', () => {
+  const pairPlan = buildCombinedArchivePlan('nb-mri-wrist', ['nb-mri-ankle']);
+  assert.equal(pairPlan.combinedNotebooks.length, 2);
+  assert.equal(pairPlan.requests.length, 2);
+  assert.ok(pairPlan.combinedFilterDisplay.includes('OR'));
+
+  const allExtras = BUILTIN_NOTEBOOK_CATALOG.slice(1).map((m) => m.id);
+  const fullPlan = buildCombinedArchivePlan(BUILTIN_NOTEBOOK_CATALOG[0].id, allExtras);
+  assert.equal(fullPlan.combinedNotebooks.length, BUILTIN_NOTEBOOK_CATALOG.length);
+  assert.ok(fullPlan.requests.length <= 9);
+  assert.ok(fullPlan.requests.some((r) => r.metadataFilter.includes(' OR ')));
 });

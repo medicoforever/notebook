@@ -11,6 +11,10 @@ import {
   selectArchiveStoresForQuery,
 } from '../data/archiveStores';
 import {
+  buildCombinedArchivePlan,
+  CombinedArchiveRequestTarget,
+} from '../data/notebookCatalog';
+import {
   buildGroundedSystemInstruction,
   buildSourceContextBlock,
   validateCustomInstructions,
@@ -30,6 +34,7 @@ import {
 import { findQuoteRange, segmentSourceText } from '../utils/sourceChunking';
 import {
   ApiKeyRecord,
+  getAgenticRetrievalConfig,
   getArchiveProxyConfig,
   getAutoModelFallback,
   getFileSearchCitationsEnabled,
@@ -80,6 +85,7 @@ export interface GroundedChatResponse {
   passagesUsed?: number;
   totalPassages?: number;
   modelUsed?: string;
+  retrievalNote?: string;
 }
 
 export interface GeminiApiError extends Error {
@@ -1021,7 +1027,10 @@ export async function queryGroundedChatClient(params: {
   customInstructions: CustomInstructionsConfig;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   archiveMode?: ArchiveModeConfig;
+  primaryNotebookId?: string;
   overrideModel?: string;
+  forceAgenticDeepen?: boolean;
+  previousWeakAnswer?: string;
   onStreamDelta?: (partialText: string) => void;
 }): Promise<GroundedChatResponse> {
   const {
@@ -1030,7 +1039,10 @@ export async function queryGroundedChatClient(params: {
     customInstructions,
     history,
     archiveMode,
+    primaryNotebookId,
     overrideModel,
+    forceAgenticDeepen = false,
+    previousWeakAnswer,
     onStreamDelta,
   } = params;
   const selectedSources = sources.filter((s) => s.selected);
@@ -1170,9 +1182,12 @@ export async function queryGroundedChatClient(params: {
     throw lastErr;
   };
 
-  // Built-in Archive.db Sharded File Search Path (Local Key Match + Shared Cloudflare Proxy Fallback)
+  // Built-in Archive.db Sharded File Search Path (Multi-Notebook Plan + Optional Agentic Corrective Loop)
   let archiveVirtualSources: Source[] = [];
   let synthesisForcedKey: string | undefined;
+  const retrievalNoteParts: string[] = [];
+  const agenticCfg = getAgenticRetrievalConfig();
+  const runAgenticLoop = agenticCfg.enabled || forceAgenticDeepen;
 
   if (archiveEnabled && archiveMode) {
     const allStoredKeys = getStoredApiKeys();
@@ -1186,38 +1201,53 @@ export async function queryGroundedChatClient(params: {
     const proxyReady = hasPasscodeProxy || hasKeyOnlyProxy;
 
     const distilled = extractRetrievalQuery(question);
-    const rankedStores = selectArchiveStoresForQuery(
-      distilled,
-      archiveMode.modalityFilter,
-      3,
-      archiveMode.storeIds
+    const storeById = new Map(ARCHIVE_SHARD_STORES.map((s) => [s.id, s]));
+
+    let planRequests: Array<CombinedArchiveRequestTarget & { store: ArchiveShardStore }> = [];
+    let combinedNotebookCount = 1;
+
+    if (primaryNotebookId) {
+      const plan = buildCombinedArchivePlan(
+        primaryNotebookId,
+        archiveMode.extraNotebookIds ?? []
+      );
+      combinedNotebookCount = plan.combinedNotebooks.length;
+      planRequests = plan.requests
+        .map((r) => {
+          const st = storeById.get(r.storeId);
+          return st ? { ...r, store: st } : null;
+        })
+        .filter((x): x is CombinedArchiveRequestTarget & { store: ArchiveShardStore } => x !== null);
+    }
+
+    if (planRequests.length === 0) {
+      const rankedStores = selectArchiveStoresForQuery(
+        distilled,
+        archiveMode.modalityFilter,
+        3,
+        archiveMode.storeIds
+      );
+      const fallbackFilter = archiveMode.metadataFilter?.trim() || '';
+      planRequests = rankedStores.map((st) => ({
+        storeId: st.id,
+        metadataFilter: fallbackFilter,
+        notebookIds: [],
+        notebookTitles: [st.region],
+        store: st,
+      }));
+    }
+
+    if (combinedNotebookCount > 1) {
+      retrievalNoteParts.push(`Combined ${combinedNotebookCount} notebooks`);
+    }
+
+    const runnableRequests = planRequests.filter(
+      (r) => keyByMask.has(r.store.keyMask) || proxyReady
     );
-    const metadataFilter = archiveMode.metadataFilter?.trim() || undefined;
-
-    const matchedLocalPairs: Array<{ store: ArchiveShardStore; ownerKey: string }> = [];
-    const proxyStoresNeeded: ArchiveShardStore[] = [];
-
-    for (const st of rankedStores) {
-      const ownerKey = keyByMask.get(st.keyMask);
-      if (ownerKey) {
-        matchedLocalPairs.push({ store: st, ownerKey });
-      } else if (proxyReady) {
-        proxyStoresNeeded.push(st);
-      }
-    }
-
-    if (matchedLocalPairs.length === 0 && proxyStoresNeeded.length === 0) {
-      for (const st of ARCHIVE_SHARD_STORES) {
-        const ownerKey = keyByMask.get(st.keyMask);
-        if (ownerKey) {
-          matchedLocalPairs.push({ store: st, ownerKey });
-          if (matchedLocalPairs.length >= 2) break;
-        }
-      }
-    }
-
-    if (matchedLocalPairs.length === 0 && proxyStoresNeeded.length === 0) {
-      const neededMasks = rankedStores.map((s) => `${s.keyMask} (${s.modality})`).join(', ');
+    if (runnableRequests.length === 0) {
+      const neededMasks = planRequests
+        .map((r) => `${r.store.keyMask} (${r.store.modality})`)
+        .join(', ');
       throw new Error(
         `No matching API key or Shared Proxy found for archive.db File Search stores (${neededMasks}). Open "Add Gemini Key" to add your key(s) or enter the Shared Archive Proxy URL + Passcode.`
       );
@@ -1229,14 +1259,17 @@ export async function queryGroundedChatClient(params: {
     }
 
     const canDirectSingleStoreFs =
-      matchedLocalPairs.length === 1 &&
-      proxyStoresNeeded.length === 0 &&
+      !runAgenticLoop &&
+      runnableRequests.length === 1 &&
+      keyByMask.has(runnableRequests[0].store.keyMask) &&
       selectedSources.length === 0 &&
       (FILE_SEARCH_FALLBACK_MODELS.includes(primaryModel) ||
         primaryModel === 'gemini-2.5-flash');
 
     if (canDirectSingleStoreFs) {
-      const target = matchedLocalPairs[0];
+      const targetReq = runnableRequests[0];
+      const ownerKey = keyByMask.get(targetReq.store.keyMask)!;
+      const singleFilter = targetReq.metadataFilter?.trim() || undefined;
       const lengthInstruction =
         customInstructions.responseLength === 'longer'
           ? 'Provide a thorough, complete response.'
@@ -1264,15 +1297,15 @@ export async function queryGroundedChatClient(params: {
           tools: [
             {
               fileSearch: {
-                fileSearchStoreNames: [target.store.storeName],
+                fileSearchStoreNames: [targetReq.store.storeName],
                 topK: retrievalParams.fileSearchTopK,
-                ...(metadataFilter ? { metadataFilter } : {}),
+                ...(singleFilter ? { metadataFilter: singleFilter } : {}),
               },
             },
           ],
         },
         {},
-        target.ownerKey,
+        ownerKey,
         true
       );
 
@@ -1290,8 +1323,8 @@ export async function queryGroundedChatClient(params: {
         .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
         .filter(Boolean);
       const virtualSource: Source = {
-        id: target.store.id,
-        title: `Archive (${target.store.region})`,
+        id: targetReq.store.id,
+        title: `Archive (${targetReq.notebookTitles.join(' + ')})`,
         type: 'text',
         content: retrievedChunkTexts.join('\n\n'),
         passages: segmentSourceText(retrievedChunkTexts.join('\n\n')),
@@ -1319,142 +1352,355 @@ export async function queryGroundedChatClient(params: {
         usedSourceCount: 1,
         retrievalMode: 'file-search',
         passagesUsed: gmChunks.length,
-        totalPassages: target.store.reportCount,
+        totalPassages: targetReq.store.reportCount,
         modelUsed: fsModelUsed,
+        retrievalNote: retrievalNoteParts.join(' · ') || undefined,
       };
     }
 
-    // 2-Step Retrieval (direct local pairs + Shared Cloudflare Proxy pairs in parallel)
-    // -> Synthesize with User's Exact Selected Model & Thinking Level
-    const decomposed = decomposeClinicalFindings(question, retrievalParams.maxSubQueries);
-    const fsRetrievalQuery = [
-      'Retrieve representative verbatim sample radiology reports, section layouts, and clinical phrasings matching these findings:',
-      ...decomposed.slice(0, 12).map((line, i) => `${i + 1}. ${line}`),
-    ].join('\n');
-
+    // 2-Step Retrieval helper across any combination of notebooks (direct keys + Worker proxy batches of up to 12)
     const fsRetrieverModels = [
       'gemini-3-flash-preview',
       'gemini-3.5-flash-lite',
       'gemini-2.5-flash',
     ];
 
-    const localRetrievePromise = Promise.all(
-      matchedLocalPairs.map(async ({ store, ownerKey }) => {
-        for (const rModel of fsRetrieverModels) {
-          try {
-            const body: Record<string, unknown> = {
-              contents: [{ role: 'user', parts: [{ text: fsRetrievalQuery }] }],
-              tools: [
-                {
-                  fileSearch: {
-                    fileSearchStoreNames: [store.storeName],
-                    topK: retrievalParams.fileSearchTopK,
-                    ...(metadataFilter ? { metadataFilter } : {}),
-                  },
-                },
-              ],
-              generationConfig: {
-                thinkingConfig: buildThinkingConfigForModel(rModel, 'minimal'),
-              },
-            };
-            const resJson = await callGeminiGenerate(ownerKey, rModel, body);
-            const gm = resJson?.candidates?.[0]?.groundingMetadata;
-            const chunks = Array.isArray(gm?.groundingChunks) ? gm.groundingChunks : [];
-            const chunkTexts = chunks
-              .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
-              .filter(Boolean);
-            const summaryTxt = extractResponseText(resJson);
-            const combined = chunkTexts.length > 0 ? chunkTexts.join('\n\n') : summaryTxt;
-            if (!combined.trim()) continue;
-            const passages = segmentSourceText(combined);
-            return {
-              id: store.id,
-              title: `Archive · ${store.region}`,
-              type: 'text' as const,
-              content: combined,
-              passages,
-              customInstructions: '',
-              selected: true,
-              wordCount: combined.split(/\s+/).length,
-              addedAt: new Date().toISOString(),
-            } satisfies Source;
-          } catch {
-            // Try next retriever model
-          }
+    const executeArchiveRetrievalPass = async (
+      queryText: string,
+      topK: number,
+      roundLabel: string,
+      seenChunkHashes: Set<string>
+    ): Promise<Source[]> => {
+      const localTargets: Array<{
+        req: CombinedArchiveRequestTarget & { store: ArchiveShardStore };
+        ownerKey: string;
+      }> = [];
+      const proxyTargets: Array<CombinedArchiveRequestTarget & { store: ArchiveShardStore }> = [];
+
+      for (const req of runnableRequests) {
+        const ownerKey = keyByMask.get(req.store.keyMask);
+        if (ownerKey) {
+          localTargets.push({ req, ownerKey });
+        } else if (proxyReady) {
+          proxyTargets.push(req);
         }
-        return null;
-      })
-    );
+      }
 
-    const proxyRetrievePromise: Promise<Array<Source | null>> =
-      proxyStoresNeeded.length > 0 && proxyReady
-        ? (async () => {
-            const storeById = new Map(proxyStoresNeeded.map((s) => [s.id, s]));
-            const reqHeaders: Record<string, string> = {
-              'Content-Type': 'application/json',
-              'X-Archive-Client': 'sourcenotebook-key-only',
-            };
-            if (proxyCfg.passcode) {
-              reqHeaders['X-Archive-Passcode'] = proxyCfg.passcode;
+      const localPromise = Promise.all(
+        localTargets.map(async ({ req, ownerKey }, idx) => {
+          const filter = req.metadataFilter?.trim() || undefined;
+          for (const rModel of fsRetrieverModels) {
+            try {
+              const body: Record<string, unknown> = {
+                contents: [{ role: 'user', parts: [{ text: queryText }] }],
+                tools: [
+                  {
+                    fileSearch: {
+                      fileSearchStoreNames: [req.store.storeName],
+                      topK,
+                      ...(filter ? { metadataFilter: filter } : {}),
+                    },
+                  },
+                ],
+                generationConfig: {
+                  thinkingConfig: buildThinkingConfigForModel(rModel, 'minimal'),
+                },
+              };
+              const resJson = await callGeminiGenerate(ownerKey, rModel, body);
+              const gm = resJson?.candidates?.[0]?.groundingMetadata;
+              const rawChunks = Array.isArray(gm?.groundingChunks)
+                ? gm.groundingChunks
+                    .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
+                    .filter(Boolean)
+                : [];
+              const deduped = rawChunks.filter((txt: string) => {
+                const h = simpleHash(txt.slice(0, 260));
+                if (seenChunkHashes.has(h)) return false;
+                seenChunkHashes.add(h);
+                return true;
+              });
+              const summaryTxt = extractResponseText(resJson);
+              const combined =
+                deduped.length > 0
+                  ? deduped.join('\n\n')
+                  : seenChunkHashes.size === 0
+                    ? summaryTxt
+                    : '';
+              if (!combined.trim()) return null;
+              const label =
+                req.notebookTitles.length > 0 ? req.notebookTitles.join(' + ') : req.store.region;
+              return {
+                id: `${req.storeId}_${roundLabel}_${idx}`,
+                title: `Archive · ${label} (${roundLabel})`,
+                type: 'text' as const,
+                content: combined,
+                passages: segmentSourceText(combined),
+                customInstructions: '',
+                selected: true,
+                wordCount: combined.split(/\s+/).length,
+                addedAt: new Date().toISOString(),
+              } satisfies Source;
+            } catch {
+              // Try next retriever model
             }
-            const res = await fetch(`${proxyCfg.workerUrl}/archive-retrieve`, {
-              method: 'POST',
-              headers: reqHeaders,
-              body: JSON.stringify({
-                requests: proxyStoresNeeded.map((st) => ({
-                  storeId: st.id,
-                  keyMask: st.keyMask,
-                  storeName: st.storeName,
-                  query: fsRetrievalQuery,
-                  topK: retrievalParams.fileSearchTopK,
-                  ...(metadataFilter ? { metadataFilter } : {}),
-                })),
-              }),
-            });
-            const json = await res.json().catch(() => ({}));
-            if (!res.ok) {
-              throw new Error(
-                json.error?.message ||
-                  `Shared Archive Proxy error (HTTP ${res.status}). Check Worker URL and passcode.`
+          }
+          return null;
+        })
+      );
+
+      const proxyPromise: Promise<Array<Source | null>> =
+        proxyTargets.length > 0 && proxyReady
+          ? (async () => {
+              const batches: Array<typeof proxyTargets> = [];
+              for (let i = 0; i < proxyTargets.length; i += 12) {
+                batches.push(proxyTargets.slice(i, i + 12));
+              }
+              const batchResults = await Promise.all(
+                batches.map(async (batch, bIdx) => {
+                  const reqHeaders: Record<string, string> = {
+                    'Content-Type': 'application/json',
+                    'X-Archive-Client': 'sourcenotebook-key-only',
+                  };
+                  if (proxyCfg.passcode) {
+                    reqHeaders['X-Archive-Passcode'] = proxyCfg.passcode;
+                  }
+                  const res = await fetch(`${proxyCfg.workerUrl}/archive-retrieve`, {
+                    method: 'POST',
+                    headers: reqHeaders,
+                    body: JSON.stringify({
+                      requests: batch.map((target) => ({
+                        storeId: target.store.id,
+                        keyMask: target.store.keyMask,
+                        storeName: target.store.storeName,
+                        query: queryText,
+                        topK,
+                        ...(target.metadataFilter?.trim()
+                          ? { metadataFilter: target.metadataFilter.trim() }
+                          : {}),
+                      })),
+                    }),
+                  });
+                  const json = await res.json().catch(() => ({}));
+                  if (!res.ok) {
+                    throw new Error(
+                      json.error?.message ||
+                        `Shared Archive Proxy error (HTTP ${res.status}). Check Worker URL and passcode.`
+                    );
+                  }
+                  const items: any[] = Array.isArray(json.results) ? json.results : [];
+                  return items
+                    .map((item, idx): Source | null => {
+                      const target = batch[idx];
+                      if (!target) return null;
+                      const chunks: string[] = Array.isArray(item.chunks) ? item.chunks : [];
+                      const deduped = chunks.filter((txt) => {
+                        const clean = txt.trim();
+                        if (!clean) return false;
+                        const h = simpleHash(clean.slice(0, 260));
+                        if (seenChunkHashes.has(h)) return false;
+                        seenChunkHashes.add(h);
+                        return true;
+                      });
+                      const combined =
+                        deduped.length > 0
+                          ? deduped.join('\n\n')
+                          : seenChunkHashes.size === 0
+                            ? String(item.summaryText || '')
+                            : '';
+                      if (!combined.trim()) return null;
+                      const label =
+                        target.notebookTitles.length > 0
+                          ? target.notebookTitles.join(' + ')
+                          : target.store.region;
+                      return {
+                        id: `${target.store.id}_${roundLabel}_${bIdx}_${idx}`,
+                        title: `Archive · ${label} (${roundLabel})`,
+                        type: 'text',
+                        content: combined,
+                        passages: segmentSourceText(combined),
+                        customInstructions: '',
+                        selected: true,
+                        wordCount: combined.split(/\s+/).length,
+                        addedAt: new Date().toISOString(),
+                      };
+                    })
+                    .filter((x): x is Source => x !== null);
+                })
               );
-            }
-            const items: any[] = Array.isArray(json.results) ? json.results : [];
-            return items
-              .map((item): Source | null => {
-                const st = storeById.get(item.storeId);
-                if (!st) return null;
-                const chunks: string[] = Array.isArray(item.chunks) ? item.chunks : [];
-                const combined =
-                  chunks.length > 0 ? chunks.join('\n\n') : String(item.summaryText || '');
-                if (!combined.trim()) return null;
-                return {
-                  id: st.id,
-                  title: `Archive · ${st.region}`,
-                  type: 'text',
-                  content: combined,
-                  passages: segmentSourceText(combined),
-                  customInstructions: '',
-                  selected: true,
-                  wordCount: combined.split(/\s+/).length,
-                  addedAt: new Date().toISOString(),
-                };
-              })
-              .filter((x): x is Source => x !== null);
-          })()
-        : Promise.resolve([] as Source[]);
+              return batchResults.flat();
+            })()
+          : Promise.resolve([] as Source[]);
 
-    const [localSources, proxySources] = await Promise.all([
-      localRetrievePromise,
-      proxyRetrievePromise,
-    ]);
+      const [localRes, proxyRes] = await Promise.all([localPromise, proxyPromise]);
+      return [...localRes, ...proxyRes].filter((s): s is Source => s !== null);
+    };
 
-    archiveVirtualSources = [...localSources, ...proxySources].filter(
-      (s): s is Source => s !== null
+    const decomposed = decomposeClinicalFindings(question, retrievalParams.maxSubQueries);
+    const fsRetrievalQuery = [
+      'Retrieve representative verbatim sample radiology reports, section layouts, normal negatives, and clinical phrasings matching these findings:',
+      ...decomposed.slice(0, 14).map((line, i) => `${i + 1}. ${line}`),
+    ].join('\n');
+
+    const seenChunkHashes = new Set<string>();
+    archiveVirtualSources = await executeArchiveRetrievalPass(
+      fsRetrievalQuery,
+      retrievalParams.fileSearchTopK,
+      'R1',
+      seenChunkHashes
     );
+
     if (archiveVirtualSources.length === 0 && selectedSources.length === 0) {
       throw new Error(
         'Could not retrieve matching reports from the archive.db File Search stores. Check your API keys or Proxy passcode.'
       );
+    }
+
+    // Optional Agentic Self-Reflective Corrective Retrieval Loop (Default OFF unless toggled or "Refine retrieval" clicked)
+    if (runAgenticLoop && keyPool.length > 0) {
+      const totalExtraRounds = forceAgenticDeepen
+        ? Math.max(2, agenticCfg.maxRefinementRounds)
+        : agenticCfg.maxRefinementRounds;
+      const graderModel =
+        agenticCfg.agentModel === 'selected'
+          ? primaryModel
+          : agenticCfg.agentModel === 'auto'
+            ? 'gemini-3-flash-preview'
+            : agenticCfg.agentModel;
+
+      let totalAddedPassages = 0;
+      let latestReason = '';
+
+      for (let round = 1; round <= totalExtraRounds; round++) {
+        if (streamingEnabled && onStreamDelta) {
+          onStreamDelta(
+            `*Agentic Retrieval (${graderModel}): inspecting coverage after Round ${round}...*`
+          );
+        }
+
+        const previewBlock = archiveVirtualSources
+          .map((s) => `[${s.title}]\n${s.content.slice(0, 2200)}`)
+          .join('\n\n')
+          .slice(0, 16000);
+
+        const evalPrompt = [
+          'You are a Radiology Retrieval Quality Inspector inside an agentic RAG pipeline.',
+          'Compare the USER CLINICAL FINDINGS against the RETRIEVED ARCHIVE SAMPLES below.',
+          forceAgenticDeepen && round === 1 && previousWeakAnswer
+            ? `The user marked the previous output unsatisfactory and clicked "Refine retrieval":\nPREVIOUS OUTPUT EXCERPT:\n${previousWeakAnswer.slice(0, 1200)}\n`
+            : '',
+          'USER CLINICAL FINDINGS / QUESTION:',
+          decomposed.join('\n'),
+          '',
+          `SELECTED NOTEBOOKS: ${runnableRequests.map((r) => r.notebookTitles.join(', ')).join(' | ')}`,
+          '',
+          'RETRIEVED ARCHIVE SAMPLES SO FAR:',
+          previewBlock || '(None retrieved yet)',
+          '',
+          'Evaluate strictly:',
+          '1. Are specific findings, secondary associated signs, measurements, anatomical structures, and standard report formatting/impression templates well represented in the retrieved samples?',
+          '2. If "partial" or "poor" (or user requested deeper refinement), produce 2 to 3 targeted File Search queries converting any lay/resident phrasing into formal radiologist terminology, differential keywords, and exact anatomic terms.',
+        ].join('\n');
+
+        let evalResult: {
+          sufficiency?: 'good' | 'partial' | 'poor';
+          reason?: string;
+          refinedQueries?: string[];
+          recommendedTopK?: number;
+        } | null = null;
+
+        try {
+          const evalJson = await executeWithKeyRotation((key) =>
+            callGeminiGenerate(key, graderModel, {
+              contents: [{ role: 'user', parts: [{ text: evalPrompt }] }],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: 'OBJECT',
+                  properties: {
+                    sufficiency: {
+                      type: 'STRING',
+                      description: 'Exactly one of: good, partial, poor',
+                    },
+                    reason: {
+                      type: 'STRING',
+                      description: 'Short 1-sentence assessment of missing pathologies or phrasing gaps.',
+                    },
+                    refinedQueries: {
+                      type: 'ARRAY',
+                      items: { type: 'STRING' },
+                      description: 'Up to 3 targeted medical-lexicon File Search queries to recover missing findings/layouts.',
+                    },
+                    recommendedTopK: {
+                      type: 'INTEGER',
+                      description: 'Recommended File Search topK (between 16 and 36).',
+                    },
+                  },
+                  required: ['sufficiency', 'reason', 'refinedQueries'],
+                },
+                thinkingConfig: buildThinkingConfigForModel(graderModel, 'minimal'),
+              },
+            })
+          );
+          const rawEval = extractResponseText(evalJson);
+          if (rawEval) {
+            evalResult = JSON.parse(rawEval);
+          }
+        } catch {
+          // Non-fatal: continue gracefully with Round 1 samples
+          break;
+        }
+
+        const suff = (evalResult?.sufficiency || 'good').toLowerCase();
+        latestReason = (evalResult?.reason || '').trim();
+        const queries = Array.isArray(evalResult?.refinedQueries)
+          ? evalResult!.refinedQueries.map((q) => String(q).trim()).filter(Boolean).slice(0, 3)
+          : [];
+
+        if (suff === 'good' && !(forceAgenticDeepen && round === 1)) {
+          if (round === 1) {
+            retrievalNoteParts.push(`Agentic check: Round 1 sufficient`);
+          }
+          break;
+        }
+        if (queries.length === 0) break;
+
+        if (streamingEnabled && onStreamDelta) {
+          onStreamDelta(
+            `*Agentic Retrieval: gap detected (${latestReason || suff}). Running Round ${round + 1} with ${queries.length} refined queries...*`
+          );
+        }
+
+        const boostedTopK = Math.max(
+          retrievalParams.fileSearchTopK,
+          Math.min(36, Number(evalResult?.recommendedTopK) || 28)
+        );
+        const extraSourcesNested = await Promise.all(
+          queries.map((rq, qIdx) =>
+            executeArchiveRetrievalPass(
+              `Find verbatim sample radiology reports matching: ${rq}`,
+              boostedTopK,
+              `AgentR${round + 1}Q${qIdx + 1}`,
+              seenChunkHashes
+            )
+          )
+        );
+        const extraSources = extraSourcesNested.flat();
+        const newlyAddedCount = extraSources.reduce((acc, s) => acc + s.passages.length, 0);
+        totalAddedPassages += newlyAddedCount;
+        archiveVirtualSources = [...archiveVirtualSources, ...extraSources];
+
+        if (newlyAddedCount === 0) {
+          break;
+        }
+      }
+
+      if (totalAddedPassages > 0) {
+        retrievalNoteParts.push(
+          `Agentic loop added +${totalAddedPassages} passages${latestReason ? ` (${latestReason})` : ''}`
+        );
+      } else if (retrievalNoteParts.every((p) => !p.includes('Agentic'))) {
+        retrievalNoteParts.push('Agentic retrieval checked');
+      }
     }
   }
 
@@ -1747,6 +1993,7 @@ export async function queryGroundedChatClient(params: {
         passagesUsed: selection.passagesUsed,
         totalPassages: selection.totalPassages,
         modelUsed: actualModelUsed,
+        retrievalNote: retrievalNoteParts.join(' · ') || undefined,
       };
     }
 
@@ -1773,6 +2020,7 @@ export async function queryGroundedChatClient(params: {
       passagesUsed: selection.passagesUsed,
       totalPassages: selection.totalPassages,
       modelUsed: actualModelUsed,
+      retrievalNote: retrievalNoteParts.join(' · ') || undefined,
     };
   }
 
@@ -1886,6 +2134,7 @@ export async function queryGroundedChatClient(params: {
     passagesUsed: selection.passagesUsed,
     totalPassages: selection.totalPassages,
     modelUsed: actualModelUsed,
+    retrievalNote: retrievalNoteParts.join(' · ') || undefined,
   };
 }
 

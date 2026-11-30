@@ -11,7 +11,10 @@ import {
   PanelLeftOpen,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
+import { buildCombinedArchivePlan } from '../data/notebookCatalog';
+import { getAgenticRetrievalConfig } from '../services/geminiKeyManager';
 import type {
   ChatMessage,
   Citation,
@@ -30,6 +33,7 @@ interface ChatPanelProps {
   onExpandSidebar: () => void;
   onSendMessage: (question: string) => void;
   onRetryLastError: (failedAssistantMsgId: string) => void;
+  onRefineRetrieval?: (assistantMsgId: string) => void;
   onClearChat: () => void;
   onOpenConfigureChat: () => void;
   onSelectCitation: (citation: Citation) => void;
@@ -47,14 +51,18 @@ function getInstructionsSummaryLabel(_config: CustomInstructionsConfig): string 
 
 interface AssistantMessageCardProps {
   message: ChatMessage;
+  isSending?: boolean;
   onSelectCitation: (citation: Citation) => void;
   onRetry: (id: string) => void;
+  onRefineRetrieval?: (id: string) => void;
 }
 
 function AssistantMessageCard({
   message,
+  isSending = false,
   onSelectCitation,
   onRetry,
+  onRefineRetrieval,
 }: AssistantMessageCardProps) {
   const [copied, setCopied] = useState(false);
   const [showCitationsList, setShowCitationsList] = useState(false);
@@ -152,6 +160,19 @@ function AssistantMessageCard({
           </button>
         )}
 
+        {onRefineRetrieval && (
+          <button
+            type="button"
+            disabled={isSending}
+            onClick={() => onRefineRetrieval(message.id)}
+            title="Re-run with agentic query expansion & deeper multi-round retrieval"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[#1A73E8] hover:bg-[#E8F0FE]/70 disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Refine retrieval</span>
+          </button>
+        )}
+
         {typeof message.usedSourceCount === 'number' && (
           <span className="text-slate-400 tabular-nums">
             {message.retrievalMode === 'file-search'
@@ -162,6 +183,7 @@ function AssistantMessageCard({
                 ? `Retrieved ${message.passagesUsed} of ${message.totalPassages} passages · ${message.usedSourceCount} ${message.usedSourceCount === 1 ? 'source' : 'sources'}`
                 : `Grounded in ${message.usedSourceCount} ${message.usedSourceCount === 1 ? 'source' : 'sources'}`}
             {message.modelUsed ? ` · ${message.modelUsed}` : ''}
+            {message.retrievalNote ? ` · ${message.retrievalNote}` : ''}
           </span>
         )}
       </div>
@@ -207,6 +229,7 @@ export function ChatPanel({
   onExpandSidebar,
   onSendMessage,
   onRetryLastError,
+  onRefineRetrieval,
   onClearChat,
   onOpenConfigureChat,
   onSelectCitation,
@@ -223,6 +246,11 @@ export function ChatPanel({
   const selectedCount = selectedSources.length;
   const totalSources = notebook.sources.length;
   const archiveEnabled = Boolean(notebook.archiveMode?.enabled);
+  const combinedPlan = buildCombinedArchivePlan(
+    notebook.id,
+    notebook.archiveMode?.extraNotebookIds ?? []
+  );
+  const agenticEnabled = getAgenticRetrievalConfig().enabled;
   const hasAnyActiveGrounding = selectedCount > 0 || archiveEnabled;
   const instructionsSummary = getInstructionsSummaryLabel(notebook.customInstructions);
   const perSourceInstructionsCount = selectedSources.filter(
@@ -338,13 +366,26 @@ export function ChatPanel({
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
                       <span>
                         {archiveEnabled
-                          ? `All ${(notebook.reportCount ?? 0).toLocaleString()} reports · File Search${
+                          ? `All ${combinedPlan.totalReports.toLocaleString()} reports${
+                              combinedPlan.combinedNotebooks.length > 1
+                                ? ` (${combinedPlan.combinedNotebooks.length} notebooks)`
+                                : ''
+                            } · File Search${
                               totalSources > 0 ? ` + ${selectedCount}/${totalSources} sources` : ''
                             }`
                           : `${selectedCount} of ${totalSources} ${
                               totalSources === 1 ? 'source' : 'sources'
                             } selected`}
                       </span>
+                      {agenticEnabled && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-[#1A73E8] font-medium">
+                            <Sparkles className="w-3 h-3" />
+                            Agentic Inspector ON
+                          </span>
+                        </>
+                      )}
                       {instructionsSummary && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -445,8 +486,10 @@ export function ChatPanel({
                     <div key={msg.id} className="max-w-full">
                       <AssistantMessageCard
                         message={msg}
+                        isSending={isSending}
                         onSelectCitation={onSelectCitation}
                         onRetry={onRetryLastError}
+                        onRefineRetrieval={onRefineRetrieval}
                       />
                     </div>
                   )
@@ -546,7 +589,11 @@ export function ChatPanel({
                       data-testid="active-source-count"
                     >
                       {archiveEnabled
-                        ? `${(notebook.reportCount ?? 0).toLocaleString()} reports · File Search`
+                        ? `${combinedPlan.totalReports.toLocaleString()} reports${
+                            combinedPlan.combinedNotebooks.length > 1
+                              ? ` (${combinedPlan.combinedNotebooks.length} notebooks)`
+                              : ''
+                          } · File Search`
                         : `${selectedCount} ${selectedCount === 1 ? 'source' : 'sources'}`}
                     </span>
 
