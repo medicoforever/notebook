@@ -31,10 +31,19 @@ export function SourceViewer({
   useEffect(() => {
     if (citationFocus && citationFocus.sourceId === source.id) {
       setGuideOpen(false);
-      const targetEl = passageRefs.current.get(citationFocus.passageId);
-      if (targetEl) {
-        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
+      const scrollToTarget = () => {
+        const targetEl = passageRefs.current.get(citationFocus.passageId);
+        if (targetEl) {
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      };
+      scrollToTarget();
+      const rafId = window.requestAnimationFrame(scrollToTarget);
+      const timerId = window.setTimeout(scrollToTarget, 60);
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        window.clearTimeout(timerId);
+      };
     }
   }, [citationFocus, source.id]);
 
@@ -62,7 +71,15 @@ export function SourceViewer({
           </h2>
 
           <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5 tabular-nums">
-            <span>CURATED REPORT GROUP</span>
+            <span>
+              {source.id.startsWith('k') ||
+              source.id.startsWith('stitched_') ||
+              source.id.startsWith('cit-fallback-') ||
+              source.title.startsWith('Archive') ||
+              source.title.startsWith('Report:')
+                ? 'RETRIEVED ARCHIVE REPORT'
+                : 'CURATED REPORT GROUP'}
+            </span>
             <span aria-hidden="true">·</span>
             <span>
               {source.wordCount.toLocaleString()}{' '}

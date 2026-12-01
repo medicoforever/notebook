@@ -63,6 +63,7 @@ export interface ChatMessage {
   totalPassages?: number;
   modelUsed?: string;
   retrievalNote?: string;
+  citedSources?: Source[];
   createdAt: string;
   error?: string;
 }

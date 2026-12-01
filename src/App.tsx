@@ -62,6 +62,7 @@ export default function App() {
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [loadingSourceGuideId, setLoadingSourceGuideId] = useState<string | null>(null);
   const [hasHydratedIdb, setHasHydratedIdb] = useState(false);
+  const [fallbackCitedSources, setFallbackCitedSources] = useState<Source[]>([]);
 
   const activeNotebook =
     notebooks.find((n) => n.id === activeNotebookId) ?? notebooks[0];
@@ -261,6 +262,7 @@ export default function App() {
         totalPassages: data.totalPassages,
         modelUsed: data.modelUsed,
         retrievalNote: data.retrievalNote,
+        citedSources: Array.isArray(data.retrievedSources) ? data.retrievedSources : undefined,
         createdAt: new Date().toISOString(),
       };
 
@@ -402,22 +404,74 @@ export default function App() {
     }));
   };
 
-  const handleSelectCitation = (citation: Citation) => {
-    const target = activeNotebook.sources.find((s) => s.id === citation.sourceId);
-    if (!target) {
-      return;
+  const inspectableArchiveSources = useMemo(() => {
+    const map = new Map<string, Source>();
+    for (const msg of activeNotebook.messages) {
+      for (const src of msg.citedSources ?? []) {
+        map.set(src.id, src);
+      }
     }
+    for (const src of fallbackCitedSources) {
+      if (!map.has(src.id)) {
+        map.set(src.id, src);
+      }
+    }
+    return Array.from(map.values());
+  }, [activeNotebook.messages, fallbackCitedSources]);
+
+  const handleSelectCitation = (citation: Citation) => {
+    const allSources = [...activeNotebook.sources, ...inspectableArchiveSources];
+    let target = allSources.find((s) => s.id === citation.sourceId);
+    let resolvedSourceId = citation.sourceId;
+    let resolvedPassageId = citation.passageId || 'P1';
+
+    if (!target) {
+      // Fallback for older saved citations lacking full retrievedSources payload
+      const quote = citation.exactQuote?.trim();
+      if (!quote) return;
+      resolvedSourceId = citation.sourceId || `cit-fallback-${Date.now()}`;
+      resolvedPassageId = citation.passageId || 'P1';
+      target = {
+        id: resolvedSourceId,
+        title: citation.sourceTitle || 'Retrieved Archive Excerpt',
+        type: 'text',
+        content: quote,
+        passages: [{ id: resolvedPassageId, index: 1, text: quote }],
+        customInstructions: '',
+        selected: true,
+        wordCount: quote.split(/\s+/).filter(Boolean).length,
+        addedAt: new Date().toISOString(),
+      };
+      setFallbackCitedSources((prev) => [
+        ...prev.filter((s) => s.id !== target!.id),
+        target!,
+      ]);
+    } else if (
+      resolvedPassageId &&
+      !target.passages.some((p) => p.id === resolvedPassageId) &&
+      citation.exactQuote
+    ) {
+      const matched = target.passages.find((p) =>
+        p.text.toLowerCase().includes(citation.exactQuote.slice(0, 40).toLowerCase())
+      );
+      if (matched) resolvedPassageId = matched.id;
+      else if (target.passages[0]) resolvedPassageId = target.passages[0].id;
+    }
+
     setIsSidebarCollapsed(false);
-    setInspectedSourceId(citation.sourceId);
+    setInspectedSourceId(resolvedSourceId);
     setCitationFocus({
-      sourceId: citation.sourceId,
-      passageId: citation.passageId,
+      sourceId: resolvedSourceId,
+      passageId: resolvedPassageId,
       exactQuote: citation.exactQuote,
       citationIndex: citation.index,
       nonce: Date.now(),
     });
     setMobileView('sources');
-    if (!target.sourceGuide) {
+    if (
+      activeNotebook.sources.some((s) => s.id === resolvedSourceId) &&
+      !target.sourceGuide
+    ) {
       void ensureSourceGuide(activeNotebook.id, target);
     }
   };
@@ -488,6 +542,7 @@ export default function App() {
               notebookTitle={activeNotebook.title}
               reportCount={activeNotebook.reportCount ?? 0}
               sources={activeNotebook.sources}
+              extraInspectableSources={inspectableArchiveSources}
               inspectedSourceId={inspectedSourceId}
               citationFocus={citationFocus}
               loadingSourceGuideId={loadingSourceGuideId}

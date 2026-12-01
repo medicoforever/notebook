@@ -29,6 +29,7 @@ interface SourcesPanelProps {
   notebookTitle?: string;
   reportCount?: number;
   sources: Source[];
+  extraInspectableSources?: Source[];
   isLoadingSources?: boolean;
   inspectedSourceId: string | null;
   citationFocus: ActiveCitationFocus | null;
@@ -60,6 +61,7 @@ export function SourcesPanel({
   notebookTitle = 'Specialty Archive',
   reportCount = 0,
   sources,
+  extraInspectableSources = [],
   isLoadingSources = false,
   inspectedSourceId,
   citationFocus,
@@ -79,8 +81,9 @@ export function SourcesPanel({
   const [extraSearch, setExtraSearch] = useState('');
   const [extraCategory, setExtraCategory] = useState<'ALL' | NotebookCategory>('ALL');
 
+  const allInspectableSources = [...sources, ...extraInspectableSources];
   const inspectedSource = inspectedSourceId
-    ? sources.find((s) => s.id === inspectedSourceId) ?? null
+    ? allInspectableSources.find((s) => s.id === inspectedSourceId) ?? null
     : null;
 
   if (inspectedSource) {
@@ -424,6 +427,36 @@ export function SourcesPanel({
                 ))}
               </ul>
             </div>
+
+            {extraInspectableSources.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="px-1 text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
+                  Cited Reports in This Chat ({extraInspectableSources.length})
+                </p>
+                <ul className="space-y-1">
+                  {extraInspectableSources.map((src) => (
+                    <li key={src.id}>
+                      <button
+                        type="button"
+                        onClick={() => onInspectSource(src.id)}
+                        className="w-full text-left flex items-start gap-2 px-3 py-2 rounded-xl border border-slate-200/80 bg-white hover:bg-[#F4F8FE] hover:border-[#1A73E8]/40 transition-colors"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-[#1A73E8] mt-0.5 shrink-0" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-xs font-medium text-slate-800 truncate">
+                            {src.title}
+                          </span>
+                          <span className="block text-[10.5px] text-slate-500 tabular-nums">
+                            {src.passages.length}{' '}
+                            {src.passages.length === 1 ? 'passage' : 'passages'}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             {sources.length > 0 && (
               <ul className="space-y-1 pt-2 border-t border-slate-100">

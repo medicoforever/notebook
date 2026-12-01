@@ -91,6 +91,23 @@ export interface GroundedChatResponse {
   totalPassages?: number;
   modelUsed?: string;
   retrievalNote?: string;
+  retrievedSources?: Source[];
+}
+
+function collectCitedSources(citations: Citation[], candidates: Source[]): Source[] {
+  if (citations.length === 0 || candidates.length === 0) return [];
+  const byId = new Map(candidates.map((s) => [s.id, s]));
+  const seen = new Set<string>();
+  const out: Source[] = [];
+  for (const cit of citations) {
+    if (!cit.sourceId || seen.has(cit.sourceId)) continue;
+    const match = byId.get(cit.sourceId);
+    if (match) {
+      seen.add(cit.sourceId);
+      out.push(match);
+    }
+  }
+  return out;
 }
 
 export interface GeminiApiError extends Error {
@@ -1356,15 +1373,16 @@ export async function queryGroundedChatClient(params: {
       const retrievedChunkTexts = gmChunks
         .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
         .filter(Boolean);
+      const joinedText = retrievedChunkTexts.join('\n\n');
       const virtualSource: Source = {
         id: targetReq.store.id,
         title: `Archive (${targetReq.notebookTitles.join(' + ')})`,
         type: 'text',
-        content: retrievedChunkTexts.join('\n\n'),
-        passages: segmentSourceText(retrievedChunkTexts.join('\n\n')),
+        content: joinedText,
+        passages: segmentSourceText(joinedText),
         customInstructions: '',
         selected: true,
-        wordCount: 0,
+        wordCount: joinedText.split(/\s+/).filter(Boolean).length,
         addedAt: new Date().toISOString(),
       };
 
@@ -1389,6 +1407,7 @@ export async function queryGroundedChatClient(params: {
         totalPassages: targetReq.store.reportCount,
         modelUsed: fsModelUsed,
         retrievalNote: retrievalNoteParts.join(' · ') || undefined,
+        retrievedSources: collectCitedSources(fsGrounding.citations, [virtualSource]),
       };
     }
 
@@ -2264,6 +2283,7 @@ export async function queryGroundedChatClient(params: {
         totalPassages: selection.totalPassages,
         modelUsed: actualModelUsed,
         retrievalNote: retrievalNoteParts.join(' · ') || undefined,
+        retrievedSources: collectCitedSources(verifiedCitations, combinedSources),
       };
     }
 
@@ -2490,6 +2510,7 @@ export async function queryGroundedChatClient(params: {
     totalPassages: selection.totalPassages,
     modelUsed: actualModelUsed,
     retrievalNote: retrievalNoteParts.join(' · ') || undefined,
+    retrievedSources: collectCitedSources(verifiedCitations, combinedSources),
   };
 }
 
