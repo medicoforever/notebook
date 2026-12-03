@@ -5,6 +5,7 @@ import {
   mergeCatalogWithWorkspace,
   sanitizeNotebookSessionsMap,
   sanitizeSavedNotesMap,
+  sanitizeStudioArtifactsMap,
 } from './storage';
 import { LOCKED_CUSTOM_INSTRUCTIONS } from '../data/notebookCatalog';
 
@@ -98,4 +99,88 @@ test('sanitizeNotebookSessionsMap validates sessions and repairs invalid activeS
 
   assert.equal(sanitized['nb-mri-knee'].activeSessionId, 'sess-1');
   assert.equal(sanitized['nb-mri-knee'].sessions.length, 1);
+});
+
+test('sanitizeStudioArtifactsMap validates artifact types and preserves Studio payloads', () => {
+  const sanitized = sanitizeStudioArtifactsMap({
+    'nb-mri-knee': [
+      {
+        id: 'art-audio-1',
+        type: 'audio_overview',
+        title: 'Knee MRI Deep Dive',
+        audioFormat: 'Deep Dive',
+        audioScript: [
+          { speaker: 'Host A', text: 'Let us examine ACL tear patterns.' },
+          { speaker: 'Host B', text: 'Key secondary sign is pivot shift edema.' },
+        ],
+        audioTranscript: 'Host A: Let us examine ACL tear patterns.',
+        audioChapters: [{ title: 'ACL Findings', startSec: 0, endSec: 30 }],
+        audioDataUrl: 'data:audio/wav;base64,UklGRg==',
+        createdAt: '2026-12-03T00:00:00.000Z',
+      },
+      {
+        id: 'art-quiz-1',
+        notebookId: 'nb-mri-knee',
+        type: 'quiz',
+        title: 'Knee Quiz',
+        subtitle: '1 question',
+        quizItems: [
+          {
+            id: 'q1',
+            question: 'Which sign indicates ACL tear?',
+            options: ['Segond fracture', 'Normal PCL', 'No effusion', 'None'],
+            correctIndex: 0,
+            explanation: 'Segond fracture is avulsion of lateral tibial plateau.',
+          },
+        ],
+        createdAt: '2026-12-03T00:00:00.000Z',
+      },
+      {
+        id: 'bad-type',
+        type: 'invalid_type',
+        title: 'Should be dropped',
+      },
+      { bad: true },
+    ],
+  });
+
+  assert.equal(Object.keys(sanitized).length, 1);
+  assert.equal(sanitized['nb-mri-knee'].length, 2);
+  assert.equal(sanitized['nb-mri-knee'][0].notebookId, 'nb-mri-knee');
+  assert.equal(sanitized['nb-mri-knee'][0].audioScript?.length, 2);
+  assert.equal(sanitized['nb-mri-knee'][1].quizItems?.[0].correctIndex, 0);
+});
+
+test('mergeCatalogWithWorkspace preserves ChatMessage thoughtSummary and feedback fields', () => {
+  const initial = mergeCatalogWithWorkspace(null);
+  const nb = initial.notebooks[0];
+  const updated = initial.notebooks.map((item, idx) =>
+    idx === 0
+      ? {
+          ...item,
+          messages: [
+            {
+              id: 'm-user',
+              role: 'user' as const,
+              content: 'Draft report',
+              createdAt: '2026-12-03T00:00:00.000Z',
+            },
+            {
+              id: 'm-asst',
+              role: 'assistant' as const,
+              content: 'IMPRESSION: Normal knee.',
+              thoughtSummary: 'Checked ACL, PCL, menisci.',
+              feedback: { rating: 'up' as const, reason: 'Factually correct' },
+              createdAt: '2026-12-03T00:00:01.000Z',
+            },
+          ],
+        }
+      : item
+  );
+
+  const extracted = extractWorkspaceV3(updated, nb.id);
+  const rehydrated = mergeCatalogWithWorkspace(extracted);
+  const restoredMsg = rehydrated.notebooks[0].messages[1];
+  assert.equal(restoredMsg.thoughtSummary, 'Checked ACL, PCL, menisci.');
+  assert.deepEqual(restoredMsg.feedback, { rating: 'up', reason: 'Factually correct' });
 });

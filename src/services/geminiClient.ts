@@ -1,10 +1,21 @@
 import type {
   ArchiveModeConfig,
   ArchiveSearchHit,
+  AudioOverviewFormat,
+  AudioOverviewLength,
   Citation,
   CustomInstructionsConfig,
   RetrievalMode,
+  SavedNote,
   Source,
+  StudioArtifact,
+  StudioArtifactType,
+  StudioAudioChapter,
+  StudioAudioTurn,
+  StudioDataTable,
+  StudioFlashcardItem,
+  StudioMindMapNode,
+  StudioQuizItem,
 } from '../types/notebook';
 import {
   ARCHIVE_SHARD_STORES,
@@ -88,6 +99,11 @@ function simpleHash(str: string): string {
 
 export interface GroundedChatResponse {
   answer: string;
+  thoughtSummary?: string;
+  feedback?: {
+    rating: 'up' | 'down';
+    reason?: string;
+  };
   citations: Citation[];
   insufficientContext: boolean;
   usedSourceCount: number;
@@ -99,6 +115,24 @@ export interface GroundedChatResponse {
   retrievedSources?: Source[];
   referencedSources?: Source[];
   followUpQuestions?: string[];
+}
+
+export const STREAM_STALL_TIMEOUT_MS = 30_000;
+
+export class StreamStallError extends Error {
+  readonly code = 'STREAM_STALLED';
+  constructor(timeoutMs: number) {
+    super(`SSE stream stalled with no data chunk for ${timeoutMs}ms.`);
+    this.name = 'StreamStallError';
+  }
+}
+
+function isStreamStallError(err: unknown): boolean {
+  return (
+    err instanceof StreamStallError ||
+    (err instanceof Error && err.name === 'StreamStallError') ||
+    (typeof err === 'object' && err !== null && (err as { code?: string }).code === 'STREAM_STALLED')
+  );
 }
 
 function isAbortError(err: unknown): boolean {
@@ -226,7 +260,7 @@ export async function executeWithKeyRotation<T>(
       updateApiKeyStatus(candidate.id, 'active');
       return result;
     } catch (rawError: unknown) {
-      if (isAbortError(rawError) || options?.signal?.aborted) {
+      if (isAbortError(rawError) || options?.signal?.aborted || isStreamStallError(rawError)) {
         throw rawError;
       }
       const error = rawError as GeminiApiError;
@@ -327,13 +361,26 @@ async function callGeminiGenerate(
 /**
  * Extracts visible text from Gemini response parts, skipping internal thought traces.
  */
-function extractResponseText(responseJson: any): string {
+export function extractResponseText(responseJson: any): string {
   const parts = responseJson?.candidates?.[0]?.content?.parts;
   if (!Array.isArray(parts)) return '';
   return parts
     .filter((p: any) => !p.thought && typeof p.text === 'string')
     .map((p: any) => p.text)
     .join('\n')
+    .trim();
+}
+
+/**
+ * Extracts model thinking trace (`part.thought === true`) from Gemini response parts.
+ */
+export function extractResponseThoughts(responseJson: any): string {
+  const parts = responseJson?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .filter((p: any) => p?.thought === true && typeof p?.text === 'string')
+    .map((p: any) => p.text)
+    .join('')
     .trim();
 }
 
@@ -440,14 +487,17 @@ export function extractJsonAnswerFieldLive(rawPartialJson: string): string {
 }
 
 /**
- * Low-level SSE streaming call to Gemini models.streamGenerateContent?alt=sse.
+ * Low-level SSE streaming call to Gemini models.streamGenerateContent?alt=sse
+ * with real `part.thought === true` trace separation and a 30s stall watchdog.
  */
-async function callGeminiStream(
+export async function callGeminiStream(
   apiKey: string,
   model: string,
   body: Record<string, unknown>,
   onTextDelta?: (accumulatedRawText: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onThoughtDelta?: (accumulatedThoughts: string) => void,
+  stallTimeoutMs = STREAM_STALL_TIMEOUT_MS
 ): Promise<any> {
   throwIfAborted(signal);
   const isProxy = apiKey === PROXY_KEY_SENTINEL;
@@ -456,130 +506,266 @@ async function callGeminiStream(
     ? `${proxyCfg!.workerUrl}/generate`
     : `${GEMINI_API_BASE}/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(isProxy
-        ? { 'X-Archive-Passcode': proxyCfg!.passcode }
-        : { 'X-Goog-Api-Client': 'sourcenotebook-web/1.0' }),
-    },
-    body: JSON.stringify(isProxy ? { model, stream: true, payload: body } : body),
-    signal,
-  });
+  const streamController = new AbortController();
+  let stalled = false;
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let rejectPendingStall: ((err: Error) => void) | null = null;
 
-  if (!res.ok) {
-    let json: any = {};
-    try {
-      json = await res.json();
-    } catch {
-      // ignore non-json body
-    }
-    const errorMsg =
-      json.error?.message ||
-      json.error?.status ||
-      `Gemini API HTTP ${res.status}: ${res.statusText}`;
-    const err = new Error(errorMsg) as GeminiApiError;
-    err.status = res.status;
-    err.details = json.error;
-    throw err;
+  const onParentAbort = () => {
+    streamController.abort();
+    void activeReader?.cancel().catch(() => {});
+  };
+  if (signal) {
+    signal.addEventListener('abort', onParentAbort, { once: true });
   }
 
-  if (!res.body) {
-    throw new Error('Streaming response body is unavailable.');
-  }
+  const clearStallTimer = () => {
+    if (stallTimer !== null) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  };
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let accumulatedText = '';
-  let groundingChunks: any[] = [];
-  const groundingSupports: any[] = [];
-  const seenSupports = new Set<string>();
+  const armStallTimer = () => {
+    clearStallTimer();
+    stallTimer = setTimeout(() => {
+      stalled = true;
+      const stallErr = new StreamStallError(stallTimeoutMs);
+      streamController.abort();
+      void activeReader?.cancel().catch(() => {});
+      rejectPendingStall?.(stallErr);
+      rejectPendingStall = null;
+    }, stallTimeoutMs);
+  };
 
-  const processLine = (line: string) => {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) return;
-    const payloadStr = trimmed.slice(5).trim();
-    if (!payloadStr || payloadStr === '[DONE]') return;
-
-    let chunk: any;
+  try {
+    armStallTimer();
+    let res: Response;
     try {
-      chunk = JSON.parse(payloadStr);
-    } catch {
-      return;
+      res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(isProxy
+            ? { 'X-Archive-Passcode': proxyCfg!.passcode }
+            : { 'X-Goog-Api-Client': 'sourcenotebook-web/1.0' }),
+        },
+        body: JSON.stringify(isProxy ? { model, stream: true, payload: body } : body),
+        signal: streamController.signal,
+      });
+    } catch (fetchErr) {
+      if (stalled && !signal?.aborted) {
+        throw new StreamStallError(stallTimeoutMs);
+      }
+      throw fetchErr;
     }
 
-    if (chunk?.error) {
-      const err = new Error(chunk.error.message || 'Gemini stream error') as GeminiApiError;
-      err.status = chunk.error.code;
-      err.details = chunk.error;
+    if (!res.ok) {
+      clearStallTimer();
+      let json: any = {};
+      try {
+        json = await res.json();
+      } catch {
+        // ignore non-json body
+      }
+      const errorMsg =
+        json.error?.message ||
+        json.error?.status ||
+        `Gemini API HTTP ${res.status}: ${res.statusText}`;
+      const err = new Error(errorMsg) as GeminiApiError;
+      err.status = res.status;
+      err.details = json.error;
       throw err;
     }
 
-    const parts = chunk?.candidates?.[0]?.content?.parts;
-    if (Array.isArray(parts)) {
-      let delta = '';
-      for (const p of parts) {
-        if (!p?.thought && typeof p?.text === 'string') {
-          delta += p.text;
-        }
-      }
-      if (delta) {
-        accumulatedText += delta;
-        onTextDelta?.(accumulatedText);
-      }
+    if (!res.body) {
+      clearStallTimer();
+      throw new Error('Streaming response body is unavailable.');
     }
 
-    const gm = chunk?.candidates?.[0]?.groundingMetadata;
-    if (gm) {
-      if (Array.isArray(gm.groundingChunks) && gm.groundingChunks.length >= groundingChunks.length) {
-        groundingChunks = gm.groundingChunks;
+    const reader = res.body.getReader();
+    activeReader = reader;
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let accumulatedText = '';
+    let accumulatedThoughts = '';
+    let groundingChunks: any[] = [];
+    const groundingSupports: any[] = [];
+    const seenSupports = new Set<string>();
+
+    const processLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) return;
+      const payloadStr = trimmed.slice(5).trim();
+      if (!payloadStr || payloadStr === '[DONE]') return;
+
+      let chunk: any;
+      try {
+        chunk = JSON.parse(payloadStr);
+      } catch {
+        return;
       }
-      if (Array.isArray(gm.groundingSupports)) {
-        for (const sup of gm.groundingSupports) {
-          const sig = `${sup?.segment?.startIndex ?? ''}-${sup?.segment?.endIndex ?? ''}-${(
-            sup?.groundingChunkIndices || []
-          ).join(',')}`;
-          if (!seenSupports.has(sig)) {
-            seenSupports.add(sig);
-            groundingSupports.push(sup);
+
+      if (chunk?.error) {
+        const err = new Error(chunk.error.message || 'Gemini stream error') as GeminiApiError;
+        err.status = chunk.error.code;
+        err.details = chunk.error;
+        throw err;
+      }
+
+      const parts = chunk?.candidates?.[0]?.content?.parts;
+      if (Array.isArray(parts)) {
+        let textDelta = '';
+        let thoughtDelta = '';
+        for (const p of parts) {
+          if (typeof p?.text !== 'string') continue;
+          if (p?.thought === true) {
+            thoughtDelta += p.text;
+          } else {
+            textDelta += p.text;
+          }
+        }
+        if (thoughtDelta) {
+          accumulatedThoughts += thoughtDelta;
+          onThoughtDelta?.(accumulatedThoughts);
+        }
+        if (textDelta) {
+          accumulatedText += textDelta;
+          onTextDelta?.(accumulatedText);
+        }
+      }
+
+      const gm = chunk?.candidates?.[0]?.groundingMetadata;
+      if (gm) {
+        if (Array.isArray(gm.groundingChunks) && gm.groundingChunks.length >= groundingChunks.length) {
+          groundingChunks = gm.groundingChunks;
+        }
+        if (Array.isArray(gm.groundingSupports)) {
+          for (const sup of gm.groundingSupports) {
+            const sig = `${sup?.segment?.startIndex ?? ''}-${sup?.segment?.endIndex ?? ''}-${(
+              sup?.groundingChunkIndices || []
+            ).join(',')}`;
+            if (!seenSupports.has(sig)) {
+              seenSupports.add(sig);
+              groundingSupports.push(sup);
+            }
           }
         }
       }
-    }
-  };
+    };
 
-  while (true) {
-    if (signal?.aborted) {
-      await reader.cancel().catch(() => {});
-      throw new DOMException('Request aborted', 'AbortError');
-    }
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? '';
-    for (const line of lines) {
-      processLine(line);
-    }
-  }
-  if (buffer.trim()) {
-    processLine(buffer);
-  }
+    const readNextWithWatchdog = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+      armStallTimer();
+      return new Promise((resolve, reject) => {
+        rejectPendingStall = reject;
+        reader.read().then(
+          (resChunk) => {
+            rejectPendingStall = null;
+            clearStallTimer();
+            resolve(resChunk);
+          },
+          (err) => {
+            rejectPendingStall = null;
+            clearStallTimer();
+            if (stalled && !signal?.aborted) {
+              reject(new StreamStallError(stallTimeoutMs));
+            } else {
+              reject(err);
+            }
+          }
+        );
+      });
+    };
 
-  return {
-    candidates: [
-      {
-        content: {
-          parts: [{ text: accumulatedText }],
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException('Request aborted', 'AbortError');
+      }
+      const { value, done } = await readNextWithWatchdog();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    }
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+
+    const finalParts: Array<Record<string, unknown>> = [];
+    if (accumulatedThoughts.trim()) {
+      finalParts.push({ thought: true, text: accumulatedThoughts.trim() });
+    }
+    finalParts.push({ text: accumulatedText });
+
+    return {
+      candidates: [
+        {
+          content: {
+            parts: finalParts,
+          },
+          ...(groundingChunks.length > 0 || groundingSupports.length > 0
+            ? { groundingMetadata: { groundingChunks, groundingSupports } }
+            : {}),
         },
-        ...(groundingChunks.length > 0 || groundingSupports.length > 0
-          ? { groundingMetadata: { groundingChunks, groundingSupports } }
-          : {}),
-      },
-    ],
-  };
+      ],
+    };
+  } finally {
+    clearStallTimer();
+    rejectPendingStall = null;
+    if (signal) {
+      signal.removeEventListener('abort', onParentAbort);
+    }
+  }
+}
+
+/**
+ * Streams via SSE with the 30s stall watchdog, falling back once to `:generateContent` on stall.
+ */
+export async function callGeminiStreamWithStallFallback(params: {
+  apiKey: string;
+  model: string;
+  body: Record<string, unknown>;
+  onTextDelta?: (accumulatedRawText: string) => void;
+  onThoughtDelta?: (accumulatedThoughts: string) => void;
+  signal?: AbortSignal;
+  stallTimeoutMs?: number;
+}): Promise<any> {
+  const {
+    apiKey,
+    model,
+    body,
+    onTextDelta,
+    onThoughtDelta,
+    signal,
+    stallTimeoutMs = STREAM_STALL_TIMEOUT_MS,
+  } = params;
+  try {
+    return await callGeminiStream(
+      apiKey,
+      model,
+      body,
+      onTextDelta,
+      signal,
+      onThoughtDelta,
+      stallTimeoutMs
+    );
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) {
+      throw err;
+    }
+    if (isStreamStallError(err)) {
+      console.warn(
+        `[Gemini Stream] ${model} SSE stalled after ${stallTimeoutMs}ms; falling back once to :generateContent.`
+      );
+      return await callGeminiGenerate(apiKey, model, body, signal);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -965,9 +1151,12 @@ const HYBRID_RAG_FALLBACK_MODELS = [
   'gemini-3-flash-preview',
   'gemini-3.5-flash-lite',
   'gemini-3.6-flash',
+  'gemini-2.5-flash',
 ];
 
 const FILE_SEARCH_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-robotics-er-2-preview',
   'gemini-3-flash-preview',
   'gemini-3.5-flash-lite',
   'gemini-3.6-flash',
@@ -1073,9 +1262,14 @@ function resolveEffectiveThinkingLevel(
   customInstructions: CustomInstructionsConfig,
   question: string
 ): Exclude<ThinkingLevelOption, 'auto'> {
+  const clampForModel = (
+    lvl: Exclude<ThinkingLevelOption, 'auto'>
+  ): Exclude<ThinkingLevelOption, 'auto'> =>
+    model === 'gemini-4-hydrogen' && lvl === 'minimal' ? 'low' : lvl;
+
   const configured = getSelectedThinkingLevel();
   if (configured !== 'auto') {
-    return configured;
+    return clampForModel(configured);
   }
   if (
     model === 'gemini-robotics-er-2-preview' ||
@@ -1089,15 +1283,22 @@ function resolveEffectiveThinkingLevel(
   }
   const combined = `${customInstructions.customText} ${question}`;
   if (/\b(rapid|second|seconds|fast|quick)\b/i.test(combined)) {
-    return 'minimal';
+    return clampForModel('minimal');
   }
   return 'low';
 }
 
-function buildThinkingConfigForModel(
+export function buildThinkingConfigForModel(
   model: string,
-  level: Exclude<ThinkingLevelOption, 'auto'>
+  level: Exclude<ThinkingLevelOption, 'auto'>,
+  includeThoughts?: boolean
 ): Record<string, unknown> | undefined {
+  // Empirically verified: gemini-4-hydrogen rejects thinkingLevel=MINIMAL with 400 INVALID_ARGUMENT
+  const safeLevel: Exclude<ThinkingLevelOption, 'auto'> =
+    model === 'gemini-4-hydrogen' && level === 'minimal' ? 'low' : level;
+  const shouldIncludeThoughts =
+    typeof includeThoughts === 'boolean' ? includeThoughts : safeLevel !== 'minimal';
+
   if (model.startsWith('gemini-2.5')) {
     const budgetMap: Record<Exclude<ThinkingLevelOption, 'auto'>, number> = {
       minimal: 0,
@@ -1105,9 +1306,24 @@ function buildThinkingConfigForModel(
       medium: 4096,
       high: 8192,
     };
-    return { thinkingBudget: budgetMap[level] };
+    const thinkingBudget = budgetMap[safeLevel];
+    return {
+      thinkingBudget,
+      ...(includeThoughts === false
+        ? { includeThoughts: false }
+        : shouldIncludeThoughts && thinkingBudget > 0
+          ? { includeThoughts: true }
+          : {}),
+    };
   }
-  return { thinkingLevel: level.toUpperCase() };
+  return {
+    thinkingLevel: safeLevel.toUpperCase(),
+    ...(includeThoughts === false
+      ? { includeThoughts: false }
+      : shouldIncludeThoughts
+        ? { includeThoughts: true }
+        : {}),
+  };
 }
 
 function isStyleDraftingMode(
@@ -1129,9 +1345,10 @@ function isStyleDraftingMode(
 }
 
 const FS_RETRIEVER_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-robotics-er-2-preview',
   'gemini-3-flash-preview',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash',
 ];
 
 function resolveArchivePlanRequests(params: {
@@ -1226,6 +1443,7 @@ async function executeArchiveFileSearchTargets(params: {
     localTargets.map(async ({ req, ownerKey }) => {
       throwIfAborted(signal);
       const filter = req.metadataFilter?.trim() || undefined;
+      let fallbackSummarySources: Source[] = [];
       for (const rModel of FS_RETRIEVER_MODELS) {
         try {
           const body: Record<string, unknown> = {
@@ -1240,7 +1458,7 @@ async function executeArchiveFileSearchTargets(params: {
               },
             ],
             generationConfig: {
-              thinkingConfig: buildThinkingConfigForModel(rModel, 'minimal'),
+              thinkingConfig: buildThinkingConfigForModel(rModel, 'minimal', false),
             },
           };
           const resJson = await callGeminiGenerate(ownerKey, rModel, body, signal);
@@ -1252,29 +1470,43 @@ async function executeArchiveFileSearchTargets(params: {
             : [];
           const hadPriorChunks = seenChunkHashes.size > 0;
           const deduped = rawChunks.filter((txt: string) => {
-            const h = simpleHash(txt.slice(0, 260));
+            const h = simpleHash(txt);
             if (seenChunkHashes.has(h)) return false;
             seenChunkHashes.add(h);
             if (collectRawChunks) collectRawChunks.push(txt);
             return true;
           });
-          const summaryTxt = !hadPriorChunks && deduped.length === 0 ? extractResponseText(resJson) : '';
           const label =
             req.notebookTitles.length > 0 ? req.notebookTitles.join(' + ') : req.store.region;
-          const splitSources = buildVirtualSourcesFromArchiveChunks({
-            chunks: deduped,
-            storeId: req.store.id,
-            notebookLabel: label,
-            roundLabel,
-            fallbackSummaryText: summaryTxt,
-          });
-          if (splitSources.length > 0) return splitSources;
+          if (rawChunks.length > 0) {
+            const splitSources = buildVirtualSourcesFromArchiveChunks({
+              chunks: deduped,
+              storeId: req.store.id,
+              notebookLabel: label,
+              roundLabel,
+            });
+            if (splitSources.length > 0 || hadPriorChunks) {
+              return splitSources;
+            }
+          }
+          if (fallbackSummarySources.length === 0 && !hadPriorChunks) {
+            const summaryTxt = extractResponseText(resJson);
+            if (summaryTxt) {
+              fallbackSummarySources = buildVirtualSourcesFromArchiveChunks({
+                chunks: [],
+                storeId: req.store.id,
+                notebookLabel: label,
+                roundLabel,
+                fallbackSummaryText: summaryTxt,
+              });
+            }
+          }
         } catch (err) {
           if (isAbortError(err) || signal?.aborted) throw err;
           // Try next retriever model
         }
       }
-      return [] as Source[];
+      return fallbackSummarySources;
     })
   );
 
@@ -1328,7 +1560,7 @@ async function executeArchiveFileSearchTargets(params: {
                 const deduped = chunks.filter((txt) => {
                   const clean = txt.trim();
                   if (!clean) return false;
-                  const h = simpleHash(clean.slice(0, 260));
+                  const h = simpleHash(clean);
                   if (seenChunkHashes.has(h)) return false;
                   seenChunkHashes.add(h);
                   if (collectRawChunks) collectRawChunks.push(clean);
@@ -1454,6 +1686,7 @@ export async function queryGroundedChatClient(params: {
   forceAgenticDeepen?: boolean;
   previousWeakAnswer?: string;
   onStreamDelta?: (partialText: string) => void;
+  onThoughtDelta?: (thoughts: string) => void;
   signal?: AbortSignal;
 }): Promise<GroundedChatResponse> {
   const {
@@ -1467,6 +1700,7 @@ export async function queryGroundedChatClient(params: {
     forceAgenticDeepen = false,
     previousWeakAnswer,
     onStreamDelta,
+    onThoughtDelta,
     signal,
   } = params;
   throwIfAborted(signal);
@@ -1495,7 +1729,9 @@ export async function queryGroundedChatClient(params: {
     config: tuningConfig,
   });
   const retrievalEngine = getRetrievalEngine();
-  const streamingEnabled = getStreamingEnabled() && typeof onStreamDelta === 'function';
+  const streamingEnabled =
+    getStreamingEnabled() &&
+    (typeof onStreamDelta === 'function' || typeof onThoughtDelta === 'function');
   const fileSearchCitationsEnabled = getFileSearchCitationsEnabled();
   const styleModeCitationsEnabled = getStyleModeCitationsEnabled();
 
@@ -1522,24 +1758,40 @@ export async function queryGroundedChatClient(params: {
     };
 
     let lastEmitted = '';
-    const handleStreamRaw = streamingEnabled
-      ? (accumulatedRaw: string) => {
-          const nextText = streamJsonAnswerOnly
-            ? extractJsonAnswerFieldLive(accumulatedRaw)
-            : accumulatedRaw;
-          if (nextText && nextText !== lastEmitted) {
-            lastEmitted = nextText;
-            onStreamDelta!(nextText);
+    const handleStreamRaw =
+      streamingEnabled && typeof onStreamDelta === 'function'
+        ? (accumulatedRaw: string) => {
+            const nextText = streamJsonAnswerOnly
+              ? extractJsonAnswerFieldLive(accumulatedRaw)
+              : accumulatedRaw;
+            if (nextText && nextText !== lastEmitted) {
+              lastEmitted = nextText;
+              onStreamDelta(nextText);
+            }
           }
-        }
-      : undefined;
+        : undefined;
 
     const run = (p: Record<string, unknown>) => {
-      if (streamingEnabled && handleStreamRaw) {
+      if (streamingEnabled && (handleStreamRaw || onThoughtDelta)) {
         return forcedKey
-          ? callGeminiStream(forcedKey, targetModel, p, handleStreamRaw, signal)
+          ? callGeminiStreamWithStallFallback({
+              apiKey: forcedKey,
+              model: targetModel,
+              body: p,
+              onTextDelta: handleStreamRaw,
+              onThoughtDelta,
+              signal,
+            })
           : executeWithKeyRotation(
-              (key) => callGeminiStream(key, targetModel, p, handleStreamRaw, signal),
+              (key) =>
+                callGeminiStreamWithStallFallback({
+                  apiKey: key,
+                  model: targetModel,
+                  body: p,
+                  onTextDelta: handleStreamRaw,
+                  onThoughtDelta,
+                  signal,
+                }),
               { signal }
             );
       }
@@ -1696,7 +1948,8 @@ export async function queryGroundedChatClient(params: {
       keyByMask.has(runnableRequests[0].store.keyMask) &&
       selectedSources.length === 0 &&
       (FILE_SEARCH_FALLBACK_MODELS.includes(primaryModel) ||
-        primaryModel === 'gemini-2.5-flash');
+        primaryModel === 'gemini-2.5-flash' ||
+        primaryModel === 'gemini-robotics-er-2-preview');
 
     if (canDirectSingleStoreFs) {
       const targetReq = runnableRequests[0];
@@ -1728,6 +1981,7 @@ export async function queryGroundedChatClient(params: {
           contents: buildMultiTurnConversationContents({
             history,
             currentUserPrompt: question,
+            maxTurns: 40,
           }),
           tools: [
             {
@@ -1748,6 +2002,7 @@ export async function queryGroundedChatClient(params: {
       if (!fsText) {
         throw new Error('Archive File Search returned an empty answer.');
       }
+      const fsThoughts = extractResponseThoughts(fsJson) || undefined;
 
       const gmChunks: any[] = Array.isArray(
         fsJson?.candidates?.[0]?.groundingMetadata?.groundingChunks
@@ -1778,6 +2033,7 @@ export async function queryGroundedChatClient(params: {
 
       return {
         answer: fsGrounding.answer,
+        ...(fsThoughts ? { thoughtSummary: fsThoughts } : {}),
         insufficientContext: false,
         citations: fsGrounding.citations,
         usedSourceCount: Math.max(1, splitVirtualSources.length),
@@ -2033,7 +2289,7 @@ export async function queryGroundedChatClient(params: {
 
         const boostedTopK = Math.max(
           retrievalParams.fileSearchTopK,
-          Math.min(36, Number(evalResult?.recommendedTopK) || 28)
+          Math.min(50, Number(evalResult?.recommendedTopK) || 28)
         );
         const extraSourcesNested = await Promise.all(
           queries.map((rq, qIdx) =>
@@ -2124,8 +2380,7 @@ export async function queryGroundedChatClient(params: {
   if (
     !archiveEnabled &&
     retrievalEngine === 'file-search' &&
-    getTotalSelectedChars(selectedSources) > retrievalParams.longContextBypassChars &&
-    !primaryModel.includes('robotics')
+    getTotalSelectedChars(selectedSources) > retrievalParams.longContextBypassChars
   ) {
     const storeInfo = await ensureFileSearchStoreForSources(selectedSources);
     if (storeInfo && storeInfo.storeNames.length > 0) {
@@ -2154,6 +2409,7 @@ export async function queryGroundedChatClient(params: {
           contents: buildMultiTurnConversationContents({
             history,
             currentUserPrompt: question,
+            maxTurns: 40,
           }),
           tools: [
             {
@@ -2173,6 +2429,7 @@ export async function queryGroundedChatClient(params: {
       if (!fsText) {
         throw new Error('Gemini File Search returned an empty answer.');
       }
+      const fsThoughts = extractResponseThoughts(fsJson) || undefined;
 
       const allowFsCitations =
         fileSearchCitationsEnabled && (!draftingMode || styleModeCitationsEnabled);
@@ -2186,6 +2443,7 @@ export async function queryGroundedChatClient(params: {
 
       return {
         answer: fsGrounding.answer,
+        ...(fsThoughts ? { thoughtSummary: fsThoughts } : {}),
         insufficientContext: false,
         citations: fsGrounding.citations,
         usedSourceCount: selectedSources.length,
@@ -2433,6 +2691,7 @@ export async function queryGroundedChatClient(params: {
     const contentsPayload = buildMultiTurnConversationContents({
       history,
       currentUserPrompt: userPrompt,
+      maxTurns: 40,
     });
 
     if (styleModeCitationsEnabled) {
@@ -2486,6 +2745,7 @@ export async function queryGroundedChatClient(params: {
       if (!rawCandidateText) {
         throw new Error('Gemini returned an empty answer. Please try asking again.');
       }
+      const thoughtSummary = extractResponseThoughts(responseJson) || undefined;
 
       let parsed: {
         answer?: string;
@@ -2513,6 +2773,7 @@ export async function queryGroundedChatClient(params: {
 
       return {
         answer: cleanAnswer,
+        ...(thoughtSummary ? { thoughtSummary } : {}),
         insufficientContext: Boolean(parsed.insufficientContext),
         citations: verifiedCitations,
         usedSourceCount: combinedSources.length,
@@ -2540,6 +2801,7 @@ export async function queryGroundedChatClient(params: {
     if (!answerText) {
       throw new Error('Gemini returned an empty answer. Please try asking again.');
     }
+    let thoughtSummary = extractResponseThoughts(responseJson) || undefined;
 
     // Stage 6: Optional Post-Draft Self-RAG Verification Hop
     if (
@@ -2602,6 +2864,7 @@ export async function queryGroundedChatClient(params: {
               contents: buildMultiTurnConversationContents({
                 history,
                 currentUserPrompt: `${userPrompt}\n\nPREVIOUS DRAFT HAD THIS GAP: ${parsedCheck.gapNote}\n\nRegenerate the complete polished response fixing this gap strictly.`,
+                maxTurns: 40,
               }),
             },
             {},
@@ -2610,6 +2873,8 @@ export async function queryGroundedChatClient(params: {
           const repaired = extractResponseText(repairRes.json);
           if (repaired) {
             answerText = repaired;
+            const repairedThoughts = extractResponseThoughts(repairRes.json);
+            if (repairedThoughts) thoughtSummary = repairedThoughts;
             retrievalNoteParts.push(`Self-RAG polished (${parsedCheck.gapNote})`);
           }
         } else {
@@ -2623,6 +2888,7 @@ export async function queryGroundedChatClient(params: {
 
     return {
       answer: answerText,
+      ...(thoughtSummary ? { thoughtSummary } : {}),
       insufficientContext: false,
       citations: [],
       usedSourceCount: combinedSources.length,
@@ -2657,6 +2923,7 @@ export async function queryGroundedChatClient(params: {
       contents: buildMultiTurnConversationContents({
         history,
         currentUserPrompt: userPrompt,
+        maxTurns: 40,
       }),
     },
     {
@@ -2725,6 +2992,7 @@ export async function queryGroundedChatClient(params: {
   if (!rawCandidateText) {
     throw new Error('Gemini returned an empty answer. Please try asking again.');
   }
+  const thoughtSummary = extractResponseThoughts(responseJson) || undefined;
 
   let parsed: {
     answer?: string;
@@ -2747,6 +3015,7 @@ export async function queryGroundedChatClient(params: {
 
   return {
     answer: (parsed.answer ?? '').trim(),
+    ...(thoughtSummary ? { thoughtSummary } : {}),
     insufficientContext: Boolean(parsed.insufficientContext),
     citations: verifiedCitations,
     usedSourceCount: combinedSources.length,
@@ -3094,4 +3363,1066 @@ export async function testApiKey(
       error: err instanceof Error ? err.message : 'Network error testing API key',
     };
   }
+}
+
+// ============================================================================
+// WAV PCM Header Helpers + Multi-Speaker Gemini TTS + Studio Artifacts
+// ============================================================================
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const clean = b64.replace(/\s+/g, '');
+  if (typeof Buffer !== 'undefined') {
+    return new Uint8Array(Buffer.from(clean, 'base64'));
+  }
+  const binary = atob(clean);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Wraps raw signed 16-bit little-endian PCM bytes (default 24kHz mono) in a standard 44-byte RIFF WAV header.
+ */
+export function wrapPcm16ToWavBytes(
+  pcmBytes: Uint8Array,
+  sampleRate = 24000,
+  numChannels = 1,
+  bitsPerSample = 16
+): Uint8Array {
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = pcmBytes.byteLength;
+  const out = new Uint8Array(44 + dataSize);
+  const view = new DataView(out.buffer);
+
+  // RIFF chunk descriptor
+  out.set([0x52, 0x49, 0x46, 0x46], 0); // "RIFF"
+  view.setUint32(4, 36 + dataSize, true);
+  out.set([0x57, 0x41, 0x56, 0x45], 8); // "WAVE"
+
+  // fmt sub-chunk
+  out.set([0x66, 0x6d, 0x74, 0x20], 12); // "fmt "
+  view.setUint32(16, 16, true); // PCM subchunk size
+  view.setUint16(20, 1, true); // AudioFormat = 1 (PCM)
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+
+  // data sub-chunk
+  out.set([0x64, 0x61, 0x74, 0x61], 36); // "data"
+  view.setUint32(40, dataSize, true);
+  out.set(pcmBytes, 44);
+  return out;
+}
+
+export function parseWavHeaderInfo(bytes: Uint8Array): {
+  isValidWav: boolean;
+  sampleRate: number;
+  numChannels: number;
+  bitsPerSample: number;
+  dataByteLength: number;
+  durationSec: number;
+} {
+  if (bytes.byteLength < 44) {
+    return {
+      isValidWav: false,
+      sampleRate: 24000,
+      numChannels: 1,
+      bitsPerSample: 16,
+      dataByteLength: 0,
+      durationSec: 0,
+    };
+  }
+  const riff = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+  const wave = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+  const fmt = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+  const data = String.fromCharCode(bytes[36], bytes[37], bytes[38], bytes[39]);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const numChannels = view.getUint16(22, true) || 1;
+  const sampleRate = view.getUint32(24, true) || 24000;
+  const bitsPerSample = view.getUint16(34, true) || 16;
+  const dataByteLength = view.getUint32(40, true);
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const durationSec = byteRate > 0 ? dataByteLength / byteRate : 0;
+
+  return {
+    isValidWav: riff === 'RIFF' && wave === 'WAVE' && fmt === 'fmt ' && data === 'data',
+    sampleRate,
+    numChannels,
+    bitsPerSample,
+    dataByteLength,
+    durationSec,
+  };
+}
+
+/**
+ * Converts Gemini TTS inlineData (either `audio/wav` or raw `audio/L16` PCM) into a playable `data:audio/wav;base64,...` URL.
+ */
+export function pcmBase64ToWavDataUrl(
+  base64Data: string,
+  mimeType: string
+): { dataUrl: string; durationSec: number } {
+  const rawBytes = decodeBase64ToBytes(base64Data);
+  const lowerMime = (mimeType || '').toLowerCase();
+  const parsedExisting = parseWavHeaderInfo(rawBytes);
+
+  if (parsedExisting.isValidWav || lowerMime.includes('audio/wav') || lowerMime.includes('audio/x-wav')) {
+    const durationSec =
+      parsedExisting.durationSec > 0
+        ? parsedExisting.durationSec
+        : Math.max(0, (rawBytes.byteLength - 44) / 48000);
+    return {
+      dataUrl: `data:audio/wav;base64,${base64Data.replace(/\s+/g, '')}`,
+      durationSec,
+    };
+  }
+
+  const rateMatch = lowerMime.match(/rate\s*=\s*(\d+)/);
+  const chanMatch = lowerMime.match(/channels\s*=\s*(\d+)/);
+  const sampleRate = rateMatch ? Number.parseInt(rateMatch[1], 10) || 24000 : 24000;
+  const numChannels = chanMatch ? Number.parseInt(chanMatch[1], 10) || 1 : 1;
+
+  const wavBytes = wrapPcm16ToWavBytes(rawBytes, sampleRate, numChannels, 16);
+  const wavBase64 = encodeBytesToBase64(wavBytes);
+  const durationSec = rawBytes.byteLength / (sampleRate * numChannels * 2);
+
+  return {
+    dataUrl: `data:audio/wav;base64,${wavBase64}`,
+    durationSec,
+  };
+}
+
+const TTS_MODEL_CHAIN = [
+  'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.1-flash-tts-preview',
+  'gemini-2.5-flash-preview-tts',
+] as const;
+
+export interface SynthesizeAudioOverviewParams {
+  turns: StudioAudioTurn[];
+  hostAVoice?: string;
+  hostBVoice?: string;
+  signal?: AbortSignal;
+}
+
+export interface SynthesizeAudioOverviewResult {
+  audioDataUrl: string;
+  mimeType: string;
+  modelUsed: string;
+  durationSec: number;
+}
+
+function normalizeAudioTurnsForTts(turns: StudioAudioTurn[]): StudioAudioTurn[] {
+  const cleaned = turns
+    .map((t) => ({
+      speaker: /host\s*b|\bb\b|co-?host|guest|expert/i.test(String(t.speaker || ''))
+        ? 'Host B'
+        : 'Host A',
+      text: String(t.text || '').trim(),
+    }))
+    .filter((t) => t.text.length > 0);
+
+  // Stay comfortably under TTS 8192 input token cap
+  const capped: StudioAudioTurn[] = [];
+  let charTotal = 0;
+  for (const turn of cleaned) {
+    if (charTotal + turn.text.length > 14000 && capped.length >= 4) break;
+    capped.push(turn);
+    charTotal += turn.text.length;
+  }
+  return capped;
+}
+
+/**
+ * Multi-speaker Gemini TTS synthesis:
+ * - Primary: `gemini-3.8-flash-tts` / `gemini-3.8-flash-lite-tts` with per-part `speechMetadata: { speaker }` (`audio/wav`)
+ * - Fallback: `gemini-3.1-flash-tts-preview` / `gemini-2.5-flash-preview-tts` wrapping raw `audio/L16` PCM into a 44-byte RIFF WAV header
+ */
+export async function synthesizeAudioOverviewSpeechClient(
+  params: SynthesizeAudioOverviewParams
+): Promise<SynthesizeAudioOverviewResult> {
+  const {
+    turns,
+    hostAVoice = 'Kore',
+    hostBVoice = 'Puck',
+    signal,
+  } = params;
+  throwIfAborted(signal);
+
+  const normalizedTurns = normalizeAudioTurnsForTts(turns);
+  if (normalizedTurns.length === 0) {
+    throw new Error('Cannot synthesize audio from an empty script.');
+  }
+
+  const { synthesisForcedKey } = getArchiveExecutionContext();
+  let lastErr: unknown;
+
+  for (const ttsModel of TTS_MODEL_CHAIN) {
+    throwIfAborted(signal);
+    const requiresPerPartMetadata = ttsModel.startsWith('gemini-3.8');
+    const contents = requiresPerPartMetadata
+      ? [
+          {
+            role: 'user',
+            parts: normalizedTurns.map((t) => ({
+              text: t.text,
+              speechMetadata: { speaker: t.speaker },
+            })),
+          },
+        ]
+      : [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: normalizedTurns.map((t) => `${t.speaker}: ${t.text}`).join('\n'),
+              },
+            ],
+          },
+        ];
+
+    const payload: Record<string, unknown> = {
+      contents,
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          multiSpeakerVoiceConfig: {
+            speakerVoiceConfigs: [
+              {
+                speaker: 'Host A',
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: hostAVoice } },
+              },
+              {
+                speaker: 'Host B',
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: hostBVoice } },
+              },
+            ],
+          },
+        },
+      },
+    };
+
+    try {
+      const responseJson = synthesisForcedKey
+        ? await callGeminiGenerate(synthesisForcedKey, ttsModel, payload, signal)
+        : await executeWithKeyRotation(
+            (key) => callGeminiGenerate(key, ttsModel, payload, signal),
+            { signal }
+          );
+
+      const parts = responseJson?.candidates?.[0]?.content?.parts;
+      const audioPart = Array.isArray(parts)
+        ? parts.find((p: any) => p?.inlineData?.data && String(p.inlineData.mimeType || '').startsWith('audio/'))
+        : null;
+
+      if (!audioPart?.inlineData?.data) {
+        throw new Error(`TTS model ${ttsModel} returned no inline audio data.`);
+      }
+
+      const { dataUrl, durationSec } = pcmBase64ToWavDataUrl(
+        String(audioPart.inlineData.data),
+        String(audioPart.inlineData.mimeType || 'audio/L16;codec=pcm;rate=24000')
+      );
+
+      return {
+        audioDataUrl: dataUrl,
+        mimeType: 'audio/wav',
+        modelUsed: ttsModel,
+        durationSec,
+      };
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) throw err;
+      lastErr = err;
+      console.warn(
+        `[Gemini TTS Fallback] ${ttsModel} failed (${err instanceof Error ? err.message : 'unknown'}). Trying next TTS model...`
+      );
+    }
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('All Gemini TTS models failed to synthesize Audio Overview.');
+}
+
+function buildNoteVirtualSources(notes?: SavedNote[]): Source[] {
+  if (!Array.isArray(notes) || notes.length === 0) return [];
+  return notes
+    .filter((n) => typeof n.content === 'string' && n.content.trim().length > 0)
+    .map((n) => ({
+      id: `note_${n.id}`,
+      title: `Saved Note: ${n.title || 'Untitled Note'}`,
+      type: 'text' as const,
+      content: n.content,
+      passages: segmentSourceText(n.content),
+      customInstructions: '',
+      selected: true,
+      wordCount: n.content.split(/\s+/).filter(Boolean).length,
+      addedAt: n.createdAt || new Date().toISOString(),
+    }));
+}
+
+async function gatherStudioGroundingSources(params: {
+  notebookId: string;
+  notebookTitle: string;
+  sources: Source[];
+  notes?: SavedNote[];
+  archiveMode?: ArchiveModeConfig;
+  extraNotebookIds?: string[];
+  retrievalHint: string;
+  signal?: AbortSignal;
+}): Promise<Source[]> {
+  const {
+    notebookId,
+    notebookTitle,
+    sources,
+    notes,
+    archiveMode,
+    extraNotebookIds,
+    retrievalHint,
+    signal,
+  } = params;
+  throwIfAborted(signal);
+
+  const selectedSources = sources.filter((s) => s.selected);
+  const noteSources = buildNoteVirtualSources(notes);
+  let archiveSources: Source[] = [];
+
+  const mergedExtras = Array.from(
+    new Set([...(archiveMode?.extraNotebookIds ?? []), ...(extraNotebookIds ?? [])])
+  );
+  const effectiveArchiveMode: ArchiveModeConfig | undefined = archiveMode
+    ? { ...archiveMode, extraNotebookIds: mergedExtras }
+    : undefined;
+
+  if (effectiveArchiveMode?.enabled || notebookId) {
+    const { keyByMask, proxyCfg, proxyReady } = getArchiveExecutionContext();
+    const { planRequests } = resolveArchivePlanRequests({
+      primaryNotebookId: notebookId,
+      archiveMode: effectiveArchiveMode,
+      distilledQuery: `${notebookTitle} ${retrievalHint}`.trim(),
+    });
+    const runnableRequests = planRequests.filter(
+      (r) => keyByMask.has(r.store.keyMask) || proxyReady
+    );
+    if (runnableRequests.length > 0) {
+      archiveSources = await executeArchiveFileSearchTargets({
+        runnableRequests,
+        keyByMask,
+        proxyCfg,
+        proxyReady,
+        queryText: `Retrieve representative sample reports, clinical patterns, normal variants, diagnostic criteria, and key findings for ${notebookTitle}: ${retrievalHint}`,
+        topK: 20,
+        roundLabel: 'Studio',
+        seenChunkHashes: new Set<string>(),
+        signal,
+      });
+    }
+  }
+
+  return [...selectedSources, ...noteSources, ...archiveSources];
+}
+
+function normalizeMindMapNode(raw: any, prefix = 'mm'): StudioMindMapNode {
+  const label = String(raw?.label || raw?.title || 'Topic').trim();
+  const summary = typeof raw?.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : undefined;
+  const rawChildren = Array.isArray(raw?.children) ? raw.children : [];
+  const children = rawChildren
+    .slice(0, 8)
+    .map((child: any, idx: number) => normalizeMindMapNode(child, `${prefix}_${idx + 1}`));
+  return {
+    id: typeof raw?.id === 'string' && raw.id.trim() ? raw.id.trim() : prefix,
+    label,
+    ...(summary ? { summary } : {}),
+    ...(children.length > 0 ? { children } : {}),
+  };
+}
+
+function distributeChapterTimings(
+  chapters: StudioAudioChapter[],
+  turns: StudioAudioTurn[],
+  totalDurationSec: number
+): StudioAudioChapter[] {
+  if (chapters.length === 0) return [];
+  const effectiveTotal =
+    totalDurationSec > 0
+      ? totalDurationSec
+      : Math.max(30, Math.round(turns.reduce((acc, t) => acc + t.text.split(/\s+/).length, 0) / 2.5));
+  const slice = effectiveTotal / chapters.length;
+  return chapters.map((ch, idx) => ({
+    ...ch,
+    startSec: Math.round(idx * slice),
+    endSec: Math.round((idx + 1) * slice),
+  }));
+}
+
+export interface GenerateStudioArtifactParams {
+  type: StudioArtifactType;
+  notebookId: string;
+  notebookTitle: string;
+  sources: Source[];
+  notes?: SavedNote[];
+  archiveMode?: ArchiveModeConfig;
+  extraNotebookIds?: string[];
+  customPrompt?: string;
+  audioFormat?: AudioOverviewFormat;
+  audioLength?: AudioOverviewLength;
+  quizDifficulty?: 'Easy' | 'Medium' | 'Hard';
+  quizCount?: number;
+  flashcardDifficulty?: 'Easy' | 'Medium' | 'Hard';
+  flashcardCount?: number;
+  tableDetailLevel?: 'Summary' | 'Comprehensive';
+  synthesizeAudio?: boolean;
+  overrideModel?: string;
+  onStatusUpdate?: (status: string) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Generates grounded Studio artifacts (`audio_overview`, `briefing_doc`, `study_guide`, `quiz`,
+ * `flashcards`, `mind_map`, `data_table`) from File Search archive chunks, selected sources, and notes.
+ */
+export async function generateStudioArtifactClient(
+  params: GenerateStudioArtifactParams
+): Promise<StudioArtifact> {
+  const {
+    type,
+    notebookId,
+    notebookTitle,
+    sources,
+    notes,
+    archiveMode,
+    extraNotebookIds,
+    customPrompt = '',
+    audioFormat = 'Deep Dive',
+    audioLength = 'Default',
+    quizDifficulty = 'Medium',
+    quizCount = 8,
+    flashcardDifficulty = 'Medium',
+    flashcardCount = 12,
+    tableDetailLevel = 'Comprehensive',
+    synthesizeAudio = true,
+    overrideModel,
+    onStatusUpdate,
+    signal,
+  } = params;
+  throwIfAborted(signal);
+
+  const retrievalHintMap: Record<StudioArtifactType, string> = {
+    audio_overview: 'key findings clinical pearls imaging patterns differentials pitfalls',
+    briefing_doc: 'executive summary common pathologies diagnostic criteria key patterns',
+    study_guide: 'core concepts terminology checklist differential diagnosis review',
+    quiz: 'diagnostic findings grading criteria classic signs pitfalls measurements',
+    flashcards: 'key definitions normal negatives measurements classic signs',
+    mind_map: 'anatomical compartments pathologies sequences diagnostic hierarchy',
+    data_table: 'structured comparison pathologies imaging features differentials notes',
+  };
+
+  onStatusUpdate?.('Retrieving grounded context from sources and archive...');
+  const combinedSources = await gatherStudioGroundingSources({
+    notebookId,
+    notebookTitle,
+    sources,
+    notes,
+    archiveMode,
+    extraNotebookIds,
+    retrievalHint: `${retrievalHintMap[type]} ${customPrompt}`.trim(),
+    signal,
+  });
+
+  if (combinedSources.length === 0) {
+    throw new Error(
+      'No grounded sources or archive chunks available. Select sources or connect an API key / Shared Proxy.'
+    );
+  }
+
+  const contextBlock = buildSourceContextBlock(combinedSources).slice(0, 75_000);
+  const { synthesisForcedKey } = getArchiveExecutionContext();
+  const primaryModel = overrideModel || getSelectedModel();
+  const artifactId = `studio_${type}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const createdAt = new Date().toISOString();
+  const focusClause = customPrompt.trim()
+    ? `\nUSER FOCUS / CUSTOM INSTRUCTIONS:\n${customPrompt.trim().slice(0, 5000)}\n`
+    : '';
+
+  const runStructuredStudioCall = async (
+    systemText: string,
+    userText: string,
+    responseSchema: Record<string, unknown>
+  ): Promise<any> => {
+    const payload: Record<string, unknown> = {
+      systemInstruction: { parts: [{ text: systemText }] },
+      contents: [{ role: 'user', parts: [{ text: userText }] }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema,
+      },
+    };
+    const { json } = await callGeminiWithModelFallback({
+      primaryModel,
+      payload,
+      thinkingLevel: 'low',
+      forcedKey: synthesisForcedKey,
+      signal,
+    });
+    const rawText = extractResponseText(json);
+    if (!rawText) {
+      throw new Error(`Model returned empty Studio ${type} payload.`);
+    }
+    return JSON.parse(rawText);
+  };
+
+  if (type === 'briefing_doc' || type === 'study_guide') {
+    onStatusUpdate?.(
+      type === 'briefing_doc' ? 'Drafting Briefing Doc...' : 'Drafting Study Guide...'
+    );
+    const label = type === 'briefing_doc' ? 'Briefing Doc' : 'Study Guide';
+    const parsed = await runStructuredStudioCall(
+      'You are an expert clinical educator creating a strictly source-grounded NotebookLM Studio document. Never invent external facts or copy patient identifiers.',
+      [
+        `Create a comprehensive ${label} for "${notebookTitle}" strictly from the sources below.`,
+        type === 'briefing_doc'
+          ? 'Include clean markdown sections: ## Executive Summary, ## Core Themes & Patterns, ## Key Diagnostic Findings & Criteria, and ## Practical Takeaways.'
+          : 'Include clean markdown sections: ## Core Concepts & Terminology, ## High-Yield Review Checklist, ## Short-Answer Practice Questions, ## Answer Key, and ## Glossary.',
+        focusClause,
+        'GROUNDING SOURCES:',
+        contextBlock,
+      ].join('\n'),
+      {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          subtitle: { type: 'STRING' },
+          markdownContent: { type: 'STRING' },
+        },
+        required: ['title', 'subtitle', 'markdownContent'],
+      }
+    );
+
+    return {
+      id: artifactId,
+      notebookId,
+      type,
+      title: String(parsed.title || `${notebookTitle} — ${label}`).trim(),
+      subtitle: String(parsed.subtitle || `${combinedSources.length} grounded sources`).trim(),
+      createdAt,
+      markdownContent: String(parsed.markdownContent || '').trim(),
+    };
+  }
+
+  if (type === 'quiz') {
+    onStatusUpdate?.('Generating grounded Quiz...');
+    const count = Math.max(3, Math.min(20, quizCount));
+    const parsed = await runStructuredStudioCall(
+      'Create a strictly source-grounded multiple-choice quiz with 4 plausible options per question, exact correctIndex (0..3), hint, and grounded explanation.',
+      [
+        `Generate ${count} ${quizDifficulty}-difficulty multiple-choice questions for "${notebookTitle}" grounded strictly in the sources below.`,
+        focusClause,
+        'GROUNDING SOURCES:',
+        contextBlock,
+      ].join('\n'),
+      {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          subtitle: { type: 'STRING' },
+          items: {
+            type: 'ARRAY',
+            items: {
+              type: 'OBJECT',
+              properties: {
+                question: { type: 'STRING' },
+                options: { type: 'ARRAY', items: { type: 'STRING' } },
+                correctIndex: { type: 'INTEGER' },
+                explanation: { type: 'STRING' },
+                hint: { type: 'STRING' },
+              },
+              required: ['question', 'options', 'correctIndex', 'explanation'],
+            },
+          },
+        },
+        required: ['title', 'subtitle', 'items'],
+      }
+    );
+
+    const quizItems: StudioQuizItem[] = (Array.isArray(parsed.items) ? parsed.items : []).map(
+      (item: any, idx: number) => {
+        const opts = Array.isArray(item?.options)
+          ? item.options.map((o: unknown) => String(o).trim()).filter(Boolean).slice(0, 4)
+          : [];
+        const rawCorrect = Number(item?.correctIndex);
+        const correctIndex =
+          Number.isInteger(rawCorrect) && rawCorrect >= 0 && rawCorrect < opts.length
+            ? rawCorrect
+            : 0;
+        return {
+          id: `quiz_${idx + 1}`,
+          question: String(item?.question || '').trim(),
+          options: opts,
+          correctIndex,
+          explanation: String(item?.explanation || '').trim(),
+          ...(typeof item?.hint === 'string' && item.hint.trim()
+            ? { hint: item.hint.trim() }
+            : {}),
+        };
+      }
+    ).filter((q: StudioQuizItem) => q.question && q.options.length >= 2);
+
+    return {
+      id: artifactId,
+      notebookId,
+      type,
+      title: String(parsed.title || `${notebookTitle} Quiz`).trim(),
+      subtitle: String(
+        parsed.subtitle || `${quizItems.length} questions · ${quizDifficulty}`
+      ).trim(),
+      createdAt,
+      quizItems,
+    };
+  }
+
+  if (type === 'flashcards') {
+    onStatusUpdate?.('Generating grounded Flashcards...');
+    const count = Math.max(4, Math.min(30, flashcardCount));
+    const parsed = await runStructuredStudioCall(
+      'Create crisp, high-yield study flashcards grounded strictly in the provided sources. Never invent external facts.',
+      [
+        `Generate ${count} ${flashcardDifficulty}-difficulty flashcards for "${notebookTitle}" strictly from the sources below.`,
+        focusClause,
+        'GROUNDING SOURCES:',
+        contextBlock,
+      ].join('\n'),
+      {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          subtitle: { type: 'STRING' },
+          items: {
+            type: 'ARRAY',
+            items: {
+              type: 'OBJECT',
+              properties: {
+                front: { type: 'STRING' },
+                back: { type: 'STRING' },
+                tag: { type: 'STRING' },
+              },
+              required: ['front', 'back'],
+            },
+          },
+        },
+        required: ['title', 'subtitle', 'items'],
+      }
+    );
+
+    const flashcardItems: StudioFlashcardItem[] = (Array.isArray(parsed.items) ? parsed.items : [])
+      .map((item: any, idx: number) => ({
+        id: `fc_${idx + 1}`,
+        front: String(item?.front || '').trim(),
+        back: String(item?.back || '').trim(),
+        ...(typeof item?.tag === 'string' && item.tag.trim() ? { tag: item.tag.trim() } : {}),
+      }))
+      .filter((c: StudioFlashcardItem) => c.front && c.back);
+
+    return {
+      id: artifactId,
+      notebookId,
+      type,
+      title: String(parsed.title || `${notebookTitle} Flashcards`).trim(),
+      subtitle: String(
+        parsed.subtitle || `${flashcardItems.length} cards · ${flashcardDifficulty}`
+      ).trim(),
+      createdAt,
+      flashcardItems,
+    };
+  }
+
+  if (type === 'mind_map') {
+    onStatusUpdate?.('Building Mind Map hierarchy...');
+    const parsed = await runStructuredStudioCall(
+      'Build a hierarchical concept Mind Map strictly grounded in the provided sources.',
+      [
+        `Create a structured Mind Map tree (root -> main branches -> sub-topics) for "${notebookTitle}" strictly from the sources below.`,
+        focusClause,
+        'GROUNDING SOURCES:',
+        contextBlock,
+      ].join('\n'),
+      {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          subtitle: { type: 'STRING' },
+          root: {
+            type: 'OBJECT',
+            properties: {
+              label: { type: 'STRING' },
+              summary: { type: 'STRING' },
+              children: {
+                type: 'ARRAY',
+                items: {
+                  type: 'OBJECT',
+                  properties: {
+                    label: { type: 'STRING' },
+                    summary: { type: 'STRING' },
+                    children: {
+                      type: 'ARRAY',
+                      items: {
+                        type: 'OBJECT',
+                        properties: {
+                          label: { type: 'STRING' },
+                          summary: { type: 'STRING' },
+                        },
+                        required: ['label'],
+                      },
+                    },
+                  },
+                  required: ['label'],
+                },
+              },
+            },
+            required: ['label', 'children'],
+          },
+        },
+        required: ['title', 'subtitle', 'root'],
+      }
+    );
+
+    const mindMapRoot = normalizeMindMapNode(parsed.root, 'mm_root');
+    return {
+      id: artifactId,
+      notebookId,
+      type,
+      title: String(parsed.title || `${notebookTitle} Mind Map`).trim(),
+      subtitle: String(parsed.subtitle || 'Interactive concept hierarchy').trim(),
+      createdAt,
+      mindMapRoot,
+    };
+  }
+
+  if (type === 'data_table') {
+    onStatusUpdate?.('Extracting structured Data Table...');
+    const parsed = await runStructuredStudioCall(
+      'Extract a clean, strictly source-grounded comparison Data Table where every row matches the column count exactly.',
+      [
+        `Create a ${tableDetailLevel} structured Data Table summarizing key entities, patterns, criteria, and findings in "${notebookTitle}" strictly from the sources below.`,
+        focusClause,
+        'GROUNDING SOURCES:',
+        contextBlock,
+      ].join('\n'),
+      {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          subtitle: { type: 'STRING' },
+          columns: { type: 'ARRAY', items: { type: 'STRING' } },
+          rows: {
+            type: 'ARRAY',
+            items: { type: 'ARRAY', items: { type: 'STRING' } },
+          },
+        },
+        required: ['title', 'subtitle', 'columns', 'rows'],
+      }
+    );
+
+    const columns: string[] = Array.isArray(parsed.columns)
+      ? parsed.columns.map((c: unknown) => String(c).trim()).filter(Boolean)
+      : [];
+    const rows: string[][] = Array.isArray(parsed.rows)
+      ? parsed.rows.map((row: unknown) => {
+          const cells = Array.isArray(row) ? row.map((cell) => String(cell ?? '').trim()) : [];
+          while (cells.length < columns.length) cells.push('');
+          return cells.slice(0, columns.length);
+        })
+      : [];
+    const tableData: StudioDataTable = { columns, rows };
+
+    return {
+      id: artifactId,
+      notebookId,
+      type,
+      title: String(parsed.title || `${notebookTitle} Data Table`).trim(),
+      subtitle: String(
+        parsed.subtitle || `${rows.length} rows · ${columns.length} columns`
+      ).trim(),
+      createdAt,
+      tableData,
+    };
+  }
+
+  // Audio Overview: 2-host dialogue [Host A / Host B] + chapters + Multi-Speaker Gemini TTS
+  onStatusUpdate?.(`Writing ${audioFormat} Audio Overview script...`);
+  const targetTurnCount =
+    audioLength === 'Short' ? '8 to 10' : audioLength === 'Long' ? '18 to 22' : '12 to 16';
+  const formatGuidance: Record<AudioOverviewFormat, string> = {
+    'Deep Dive': 'Conversational, insightful exploration unpacking patterns, nuances, and clinical pearls.',
+    Brief: 'Crisp, high-signal executive summary hitting only the most essential takeaways.',
+    Critique: 'Constructive analytical review highlighting strengths, edge cases, pitfalls, and blind spots.',
+    Debate: 'Respectful point-counterpoint discussion comparing competing interpretations or differentials.',
+    Lecture: 'Structured teaching walkthrough led primarily by Host A with clarifying questions from Host B.',
+  };
+
+  const parsedAudio = await runStructuredStudioCall(
+    [
+      'You are writing a natural, engaging 2-host NotebookLM Audio Overview podcast script between "Host A" and "Host B".',
+      'Ground every fact strictly in the provided sources. Never mention patient IDs or dates. Do not put speaker labels inside the "text" field.',
+    ].join('\n'),
+    [
+      `FORMAT: ${audioFormat} (${formatGuidance[audioFormat]})`,
+      `LENGTH: ${audioLength} (${targetTurnCount} alternating turns total).`,
+      `TOPIC: "${notebookTitle}"`,
+      focusClause,
+      'Return JSON with "title", "subtitle", "chapters" (3-5 topical chapters), and "script" (array of {speaker: "Host A" | "Host B", text}).',
+      'GROUNDING SOURCES:',
+      contextBlock,
+    ].join('\n'),
+    {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING' },
+        subtitle: { type: 'STRING' },
+        chapters: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              title: { type: 'STRING' },
+              summary: { type: 'STRING' },
+            },
+            required: ['title'],
+          },
+        },
+        script: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              speaker: { type: 'STRING' },
+              text: { type: 'STRING' },
+            },
+            required: ['speaker', 'text'],
+          },
+        },
+      },
+      required: ['title', 'subtitle', 'chapters', 'script'],
+    }
+  );
+
+  const audioScript: StudioAudioTurn[] = (
+    Array.isArray(parsedAudio.script) ? parsedAudio.script : []
+  )
+    .map((t: any) => ({
+      speaker: /host\s*b|\bb\b/i.test(String(t?.speaker || '')) ? 'Host B' : 'Host A',
+      text: String(t?.text || '').trim(),
+    }))
+    .filter((t: StudioAudioTurn) => t.text.length > 0);
+
+  const audioTranscript = audioScript.map((t) => `${t.speaker}: ${t.text}`).join('\n\n');
+  const rawChapters: StudioAudioChapter[] = (
+    Array.isArray(parsedAudio.chapters) ? parsedAudio.chapters : []
+  )
+    .map((ch: any) => ({
+      title: String(ch?.title || '').trim(),
+      ...(typeof ch?.summary === 'string' && ch.summary.trim()
+        ? { summary: ch.summary.trim() }
+        : {}),
+    }))
+    .filter((ch: StudioAudioChapter) => ch.title.length > 0);
+
+  let audioDataUrl: string | undefined;
+  let audioDurationSec = 0;
+  let ttsError: string | undefined;
+
+  if (synthesizeAudio && audioScript.length > 0) {
+    onStatusUpdate?.('Synthesizing multi-speaker WAV audio...');
+    try {
+      const ttsRes = await synthesizeAudioOverviewSpeechClient({
+        turns: audioScript,
+        signal,
+      });
+      audioDataUrl = ttsRes.audioDataUrl;
+      audioDurationSec = ttsRes.durationSec;
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) throw err;
+      ttsError = err instanceof Error ? err.message : 'TTS audio synthesis failed.';
+    }
+  }
+
+  const audioChapters = distributeChapterTimings(rawChapters, audioScript, audioDurationSec);
+
+  return {
+    id: artifactId,
+    notebookId,
+    type: 'audio_overview',
+    title: String(parsedAudio.title || `${notebookTitle} — ${audioFormat}`).trim(),
+    subtitle: String(
+      parsedAudio.subtitle || `${audioFormat} · ${audioScript.length} dialogue turns`
+    ).trim(),
+    createdAt,
+    audioFormat,
+    audioScript,
+    audioTranscript,
+    audioChapters,
+    ...(audioDataUrl ? { audioDataUrl } : {}),
+    ...(audioDurationSec > 0 ? { audioDurationSec } : {}),
+    ...(ttsError ? { error: ttsError } : {}),
+  };
+}
+
+export interface AskAudioOverviewHostParams {
+  question: string;
+  artifact: StudioArtifact;
+  sources: Source[];
+  notes?: SavedNote[];
+  archiveMode?: ArchiveModeConfig;
+  synthesizeSpeech?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface AskAudioOverviewHostResult {
+  replyTurns: StudioAudioTurn[];
+  replyTranscript: string;
+  audioDataUrl?: string;
+  audioDurationSec?: number;
+  modelUsed: string;
+}
+
+/**
+ * Interactive Audio Overview Q&A ("Join" / interrupt):
+ * Generates a short grounded Host A / Host B response to the listener's question and synthesizes WAV speech.
+ */
+export async function askAudioOverviewHostClient(
+  params: AskAudioOverviewHostParams
+): Promise<AskAudioOverviewHostResult> {
+  const {
+    question,
+    artifact,
+    sources,
+    notes,
+    archiveMode,
+    synthesizeSpeech = true,
+    signal,
+  } = params;
+  throwIfAborted(signal);
+
+  const cleanQ = question.trim();
+  if (!cleanQ) {
+    throw new Error('Enter a question for the Audio Overview hosts.');
+  }
+
+  const combinedSources = await gatherStudioGroundingSources({
+    notebookId: artifact.notebookId,
+    notebookTitle: artifact.title,
+    sources,
+    notes,
+    archiveMode,
+    retrievalHint: cleanQ,
+    signal,
+  });
+
+  const contextBlock = buildSourceContextBlock(combinedSources).slice(0, 45_000);
+  const { synthesisForcedKey } = getArchiveExecutionContext();
+  const primaryModel = getSelectedModel();
+
+  const { json, modelUsed } = await callGeminiWithModelFallback({
+    primaryModel,
+    payload: {
+      systemInstruction: {
+        parts: [
+          {
+            text: 'You are Host A and Host B in an interactive NotebookLM Audio Overview. A listener just interrupted to ask a question. Respond naturally in 2-3 concise dialogue turns grounded strictly in the episode transcript and notebook sources.',
+          },
+        ],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: [
+                `EPISODE TITLE: ${artifact.title}`,
+                artifact.audioTranscript
+                  ? `EPISODE TRANSCRIPT EXCERPT:\n${artifact.audioTranscript.slice(0, 10_000)}`
+                  : '',
+                contextBlock ? `GROUNDING SOURCES:\n${contextBlock}` : '',
+                `LISTENER QUESTION:\n${cleanQ}`,
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            turns: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  speaker: { type: 'STRING' },
+                  text: { type: 'STRING' },
+                },
+                required: ['speaker', 'text'],
+              },
+            },
+          },
+          required: ['turns'],
+        },
+      },
+    },
+    thinkingLevel: 'low',
+    forcedKey: synthesisForcedKey,
+    signal,
+  });
+
+  const parsed = JSON.parse(extractResponseText(json) || '{}');
+  const replyTurns: StudioAudioTurn[] = (Array.isArray(parsed.turns) ? parsed.turns : [])
+    .map((t: any) => ({
+      speaker: /host\s*b|\bb\b/i.test(String(t?.speaker || '')) ? 'Host B' : 'Host A',
+      text: String(t?.text || '').trim(),
+    }))
+    .filter((t: StudioAudioTurn) => t.text.length > 0);
+
+  const replyTranscript = replyTurns.map((t) => `${t.speaker}: ${t.text}`).join('\n\n');
+  let audioDataUrl: string | undefined;
+  let audioDurationSec: number | undefined;
+
+  if (synthesizeSpeech && replyTurns.length > 0) {
+    try {
+      const tts = await synthesizeAudioOverviewSpeechClient({
+        turns: replyTurns,
+        signal,
+      });
+      audioDataUrl = tts.audioDataUrl;
+      audioDurationSec = tts.durationSec;
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) throw err;
+    }
+  }
+
+  return {
+    replyTurns,
+    replyTranscript,
+    ...(audioDataUrl ? { audioDataUrl } : {}),
+    ...(typeof audioDurationSec === 'number' ? { audioDurationSec } : {}),
+    modelUsed,
+  };
 }

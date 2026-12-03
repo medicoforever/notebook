@@ -96,17 +96,13 @@ export const AVAILABLE_MODELS: ModelOption[] = [
   {
     id: 'gemini-4-carbon',
     name: 'Gemini 4 Carbon',
-    description: 'Gemini 4 generation model',
-  },
-  {
-    id: 'gemini-4-argon',
-    name: 'Gemini 4 Argon',
-    description: 'Gemini 4 generation model',
+    description: 'Gemini 4 generation model (Paid tier quota)',
   },
   {
     id: 'gemini-2.5-flash',
     name: 'Gemini 2.5 Flash',
-    description: 'Legacy production model (older projects only)',
+    description: 'Reliable high-quota File Search retriever & balanced Flash',
+    badge: 'FS Reliable',
   },
 ];
 
@@ -569,7 +565,7 @@ export function getRetrievalTuningConfig(): RetrievalTuningConfig {
       charBudget: clampInt(parsed.charBudget, 12_000, 60_000, DEFAULT_RETRIEVAL_TUNING.charBudget),
       neighborWindow,
       rrfBalance,
-      fileSearchTopK: clampInt(parsed.fileSearchTopK, 8, 36, DEFAULT_RETRIEVAL_TUNING.fileSearchTopK),
+      fileSearchTopK: clampInt(parsed.fileSearchTopK, 8, 50, DEFAULT_RETRIEVAL_TUNING.fileSearchTopK),
       longContextBypassChars: clampInt(
         parsed.longContextBypassChars,
         30_000,

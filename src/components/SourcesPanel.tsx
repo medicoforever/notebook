@@ -67,6 +67,7 @@ interface SourcesPanelProps {
   onDeleteNote?: (noteId: string) => void;
   onConvertNoteToSource?: (note: SavedNote) => void;
   onSelectCitation?: (citation: Citation, extraSources?: Source[]) => void;
+  onSendNoteToStudio?: (note: SavedNote) => void;
 }
 
 function SourceTypeIcon({ type }: { type: Source['type'] }) {
@@ -106,6 +107,7 @@ export function SourcesPanel({
   onDeleteNote,
   onConvertNoteToSource,
   onSelectCitation,
+  onSendNoteToStudio,
 }: SourcesPanelProps) {
   const [activeTab, setActiveTab] = useState<'sources' | 'notes'>('sources');
   const [filterQuery, setFilterQuery] = useState('');
@@ -333,6 +335,7 @@ export function SourcesPanel({
           onDeleteNote={onDeleteNote}
           onConvertNoteToSource={onConvertNoteToSource}
           onSelectCitation={onSelectCitation}
+          onSendNoteToStudio={onSendNoteToStudio}
         />
       ) : (
         <>

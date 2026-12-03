@@ -3,6 +3,8 @@ import { ApiKeyModal } from './components/ApiKeyModal';
 import { ChatPanel } from './components/ChatPanel';
 import { ConfigureChatModal } from './components/ConfigureChatModal';
 import { SourcesPanel } from './components/SourcesPanel';
+import { studioArtifactToPlainText } from './components/StudioArtifactViewer';
+import { StudioPanel, type StudioGenerateRequest } from './components/StudioPanel';
 import { TopBar } from './components/TopBar';
 import {
   buildCombinedArchivePlan,
@@ -18,16 +20,20 @@ import type {
   SavedNote,
   Source,
   SourceGuide,
+  StudioArtifact,
+  StudioArtifactType,
 } from './types/notebook';
 import {
   loadNotesByNotebookFromIDB,
   loadSessionsByNotebookFromIDB,
   loadSourceGuidesFromIDB,
+  loadStudioArtifactsByNotebookFromIDB,
   loadWorkspaceState,
   loadWorkspaceStateAsync,
   saveNotesForNotebookToIDB,
   saveSessionsForNotebookToIDB,
   saveSourceGuideToIDB,
+  saveStudioArtifactsForNotebookToIDB,
   saveWorkspaceState,
   type NotebookSessionsState,
 } from './utils/storage';
@@ -40,6 +46,7 @@ import {
 import {
   generateNotebookSummaryClient,
   generateSourceGuideClient,
+  generateStudioArtifactClient,
   queryGroundedChatClient,
 } from './services/geminiClient';
 
@@ -89,10 +96,12 @@ export default function App() {
     return isArchiveProxyConfigured();
   });
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-  const [mobileView, setMobileView] = useState<'sources' | 'chat'>('chat');
+  const [isStudioCollapsed, setIsStudioCollapsed] = useState(false);
+  const [mobileView, setMobileView] = useState<'sources' | 'chat' | 'studio'>('chat');
   const [isSending, setIsSending] = useState(false);
   const [retrievalPhase, setRetrievalPhase] = useState('');
   const [streamingContent, setStreamingContent] = useState('');
+  const [streamingThought, setStreamingThought] = useState('');
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [loadingSourceGuideId, setLoadingSourceGuideId] = useState<string | null>(null);
   const [hasHydratedIdb, setHasHydratedIdb] = useState(false);
@@ -103,9 +112,22 @@ export default function App() {
   const [sessionsByNotebookId, setSessionsByNotebookId] = useState<
     Record<string, NotebookSessionsState>
   >({});
+  const [studioArtifactsByNotebookId, setStudioArtifactsByNotebookId] = useState<
+    Record<string, StudioArtifact[]>
+  >({});
+  const [selectedStudioArtifactId, setSelectedStudioArtifactId] = useState<string | null>(null);
+  const [isGeneratingStudio, setIsGeneratingStudio] = useState(false);
+  const [generatingStudioType, setGeneratingStudioType] = useState<StudioArtifactType | null>(
+    null
+  );
+  const [studioStatus, setStudioStatus] = useState('');
+  const [studioError, setStudioError] = useState<string | null>(null);
+  const [studioInitialFocusPrompt, setStudioInitialFocusPrompt] = useState('');
 
   const activeAbortRef = useRef<AbortController | null>(null);
+  const studioAbortRef = useRef<AbortController | null>(null);
   const streamingContentRef = useRef('');
+  const streamingThoughtRef = useRef('');
   const notebooksRef = useRef(notebooks);
   notebooksRef.current = notebooks;
   const sessionsRef = useRef(sessionsByNotebookId);
@@ -117,6 +139,7 @@ export default function App() {
   const userModifiedNotebooksRef = useRef<Set<string>>(new Set());
   const userModifiedNotesRef = useRef<Set<string>>(new Set());
   const userModifiedSessionsRef = useRef<Set<string>>(new Set());
+  const userModifiedStudioRef = useRef<Set<string>>(new Set());
 
   const activeNotebook =
     notebooks.find((n) => n.id === activeNotebookId) ?? notebooks[0];
@@ -128,12 +151,22 @@ export default function App() {
       loadNotesByNotebookFromIDB(),
       loadSourceGuidesFromIDB(),
       loadSessionsByNotebookFromIDB(),
-    ]).then(([idbState, loadedNotes, loadedGuides, loadedSessions]) => {
+      loadStudioArtifactsByNotebookFromIDB(),
+    ]).then(([idbState, loadedNotes, loadedGuides, loadedSessions, loadedStudio]) => {
       if (cancelled) return;
 
       setNotesByNotebookId((prev) => {
         const next: Record<string, SavedNote[]> = { ...loadedNotes };
         for (const nbId of userModifiedNotesRef.current) {
+          if (prev[nbId] !== undefined) {
+            next[nbId] = prev[nbId];
+          }
+        }
+        return next;
+      });
+      setStudioArtifactsByNotebookId((prev) => {
+        const next: Record<string, StudioArtifact[]> = { ...loadedStudio };
+        for (const nbId of userModifiedStudioRef.current) {
           if (prev[nbId] !== undefined) {
             next[nbId] = prev[nbId];
           }
@@ -457,9 +490,12 @@ export default function App() {
   const handleSelectNotebook = (id: string) => {
     userSwitchedNotebookRef.current = true;
     activeAbortRef.current?.abort();
+    studioAbortRef.current?.abort();
     setActiveNotebookId(id);
     setInspectedSourceId(null);
     setCitationFocus(null);
+    setSelectedStudioArtifactId(null);
+    setStudioError(null);
   };
 
   const handleToggleSource = (sourceId: string) => {
@@ -518,7 +554,9 @@ export default function App() {
         : 'Checking selected sources and verifying citations...'
     );
     setStreamingContent('');
+    setStreamingThought('');
     streamingContentRef.current = '';
+    streamingThoughtRef.current = '';
 
     try {
       const historyPayload = priorMessages
@@ -536,6 +574,13 @@ export default function App() {
         forceAgenticDeepen: options?.forceAgenticDeepen,
         previousWeakAnswer: options?.previousWeakAnswer,
         signal: controller.signal,
+        onThoughtDelta: (thoughts) => {
+          if (controller.signal.aborted || activeAbortRef.current !== controller) {
+            return;
+          }
+          streamingThoughtRef.current = thoughts;
+          setStreamingThought(thoughts);
+        },
         onStreamDelta: (partialText) => {
           if (controller.signal.aborted || activeAbortRef.current !== controller) {
             return;
@@ -569,6 +614,7 @@ export default function App() {
         id: `msg-ast-${Date.now()}`,
         role: 'assistant',
         content: data.answer || '',
+        ...(data.thoughtSummary ? { thoughtSummary: data.thoughtSummary } : {}),
         citations: Array.isArray(data.citations) ? data.citations : [],
         insufficientContext: Boolean(data.insufficientContext),
         usedSourceCount: data.usedSourceCount ?? selectedSources.length,
@@ -604,11 +650,13 @@ export default function App() {
 
       if (aborted) {
         const partial = streamingContentRef.current.trim();
+        const partialThought = streamingThoughtRef.current.trim();
         if (partial.length > 0) {
           const stoppedMsg: ChatMessage = {
             id: `msg-ast-${Date.now()}`,
             role: 'assistant',
             content: partial,
+            ...(partialThought ? { thoughtSummary: partialThought } : {}),
             citations: [],
             retrievalNote: 'Stopped by user',
             createdAt: new Date().toISOString(),
@@ -641,7 +689,9 @@ export default function App() {
         setIsSending(false);
         setRetrievalPhase('');
         setStreamingContent('');
+        setStreamingThought('');
         streamingContentRef.current = '';
+        streamingThoughtRef.current = '';
       }
     }
   };
@@ -694,6 +744,18 @@ export default function App() {
     if (isSending) return;
     syncNotebookMessagesAndSession(activeNotebook.id, []);
   };
+
+  const handleRateMessage = useCallback(
+    (messageId: string, feedback: ChatMessage['feedback']) => {
+      const nb = notebooksRef.current.find((n) => n.id === activeNotebook.id);
+      if (!nb) return;
+      const nextMessages = nb.messages.map((m) =>
+        m.id === messageId ? { ...m, feedback } : m
+      );
+      syncNotebookMessagesAndSession(nb.id, nextMessages);
+    },
+    [activeNotebook.id, syncNotebookMessagesAndSession]
+  );
 
   const activeSessionsState = useMemo<NotebookSessionsState>(() => {
     const existing = sessionsByNotebookId[activeNotebook.id];
@@ -910,6 +972,154 @@ export default function App() {
     [updateActiveNotebook]
   );
 
+  const activeStudioArtifacts = studioArtifactsByNotebookId[activeNotebook.id] ?? [];
+
+  const updateNotebookStudioArtifacts = useCallback(
+    (notebookId: string, updater: (prev: StudioArtifact[]) => StudioArtifact[]) => {
+      userModifiedStudioRef.current.add(notebookId);
+      setStudioArtifactsByNotebookId((prev) => {
+        const nextList = updater(prev[notebookId] ?? []);
+        void saveStudioArtifactsForNotebookToIDB(notebookId, nextList);
+        return {
+          ...prev,
+          [notebookId]: nextList,
+        };
+      });
+    },
+    []
+  );
+
+  const handleGenerateStudioArtifact = useCallback(
+    async (req: StudioGenerateRequest) => {
+      const targetNb = activeNotebook;
+      const targetNotes = notesByNotebookId[targetNb.id] ?? [];
+      studioAbortRef.current?.abort();
+      const controller = new AbortController();
+      studioAbortRef.current = controller;
+
+      setIsGeneratingStudio(true);
+      setGeneratingStudioType(req.type);
+      setStudioStatus('Preparing Studio generation...');
+      setStudioError(null);
+
+      try {
+        const artifact = await generateStudioArtifactClient({
+          type: req.type,
+          notebookId: targetNb.id,
+          notebookTitle: targetNb.title,
+          sources: targetNb.sources,
+          notes: targetNotes,
+          archiveMode: targetNb.archiveMode,
+          customPrompt: req.customPrompt,
+          audioFormat: req.audioFormat,
+          audioLength: req.audioLength,
+          synthesizeAudio: req.synthesizeAudio,
+          quizDifficulty: req.quizDifficulty,
+          quizCount: req.quizCount,
+          flashcardDifficulty: req.flashcardDifficulty,
+          flashcardCount: req.flashcardCount,
+          tableDetailLevel: req.tableDetailLevel,
+          onStatusUpdate: (status) => {
+            if (!controller.signal.aborted && studioAbortRef.current === controller) {
+              setStudioStatus(status);
+            }
+          },
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted || studioAbortRef.current !== controller) {
+          return;
+        }
+        updateNotebookStudioArtifacts(targetNb.id, (prev) => [artifact, ...prev]);
+        setSelectedStudioArtifactId(artifact.id);
+      } catch (err) {
+        if (studioAbortRef.current !== controller) return;
+        const aborted =
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError');
+        if (!aborted) {
+          setStudioError(
+            err instanceof Error ? err.message : 'Failed to generate Studio artifact.'
+          );
+        }
+      } finally {
+        if (studioAbortRef.current === controller) {
+          studioAbortRef.current = null;
+          setIsGeneratingStudio(false);
+          setGeneratingStudioType(null);
+          setStudioStatus('');
+        }
+      }
+    },
+    [activeNotebook, notesByNotebookId, updateNotebookStudioArtifacts]
+  );
+
+  const handleCancelStudioGeneration = useCallback(() => {
+    studioAbortRef.current?.abort();
+  }, []);
+
+  const handleDeleteStudioArtifact = useCallback(
+    (artifactId: string) => {
+      updateNotebookStudioArtifacts(activeNotebook.id, (prev) =>
+        prev.filter((a) => a.id !== artifactId)
+      );
+      setSelectedStudioArtifactId((curr) => (curr === artifactId ? null : curr));
+    },
+    [activeNotebook.id, updateNotebookStudioArtifacts]
+  );
+
+  const handleUpdateStudioArtifact = useCallback(
+    (artifactId: string, updater: (prev: StudioArtifact) => StudioArtifact) => {
+      updateNotebookStudioArtifacts(activeNotebook.id, (prev) =>
+        prev.map((a) => (a.id === artifactId ? updater(a) : a))
+      );
+    },
+    [activeNotebook.id, updateNotebookStudioArtifacts]
+  );
+
+  const handleSaveArtifactToNote = useCallback(
+    (artifact: StudioArtifact) => {
+      const content = studioArtifactToPlainText(artifact);
+      handleCreateNote(artifact.title, content);
+    },
+    [handleCreateNote]
+  );
+
+  const handleConvertArtifactToSource = useCallback(
+    (artifact: StudioArtifact) => {
+      const cleanText = studioArtifactToPlainText(artifact).trim();
+      if (!cleanText) return;
+      const newSource: Source = {
+        id: `studio-src-${artifact.id}`,
+        title: `Studio: ${artifact.title}`,
+        type: 'text',
+        content: cleanText,
+        passages: segmentSourceText(cleanText),
+        customInstructions: '',
+        selected: true,
+        wordCount: countWords(cleanText),
+        addedAt: new Date().toISOString(),
+      };
+      updateActiveNotebook((nb) => ({
+        ...nb,
+        sources: [
+          newSource,
+          ...nb.sources.filter((s) => s.id !== newSource.id),
+        ],
+      }));
+    },
+    [updateActiveNotebook]
+  );
+
+  const handleSendNoteToStudio = useCallback((note: SavedNote) => {
+    const promptText = `Focus on note "${note.title}":\n${note.content.trim().slice(0, 4600)}`;
+    setStudioInitialFocusPrompt(promptText);
+    setSelectedStudioArtifactId(null);
+    setIsStudioCollapsed(false);
+    setMobileView('studio');
+  }, []);
+
   const handleToggleExtraNotebook = (extraNotebookId: string) => {
     if (extraNotebookId === activeNotebook.id) return;
     updateActiveNotebook((nb) => {
@@ -1044,6 +1254,9 @@ export default function App() {
         apiKeyCount={apiKeyCount}
         proxyConfigured={proxyConfigured}
         onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
+        isStudioOpen={!isStudioCollapsed}
+        onToggleStudio={() => setIsStudioCollapsed((prev) => !prev)}
+        studioArtifactCount={activeStudioArtifacts.length}
       />
 
       {/* Mobile Tab Switcher (hidden on desktop) */}
@@ -1051,7 +1264,7 @@ export default function App() {
         <div
           role="tablist"
           aria-label="Workspace panels"
-          className="grid grid-cols-2 p-1 bg-slate-200/70 rounded-xl"
+          className="grid grid-cols-3 p-1 bg-slate-200/70 rounded-xl"
         >
           <button
             type="button"
@@ -1079,17 +1292,30 @@ export default function App() {
           >
             Chat
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileView === 'studio'}
+            onClick={() => setMobileView('studio')}
+            className={`py-2 text-xs font-semibold rounded-lg transition-colors tabular-nums ${
+              mobileView === 'studio'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600'
+            }`}
+          >
+            Studio{activeStudioArtifacts.length > 0 ? ` (${activeStudioArtifacts.length})` : ''}
+          </button>
         </div>
       </div>
 
-      {/* Main Two-Pane Notebook Workspace */}
-      <div className="flex-1 min-h-0 p-3 lg:p-4 flex gap-4 overflow-hidden">
+      {/* Main Three-Pane Notebook Workspace */}
+      <div className="flex-1 min-h-0 p-3 lg:p-4 flex gap-3.5 overflow-hidden">
         {/* Left Pane: Sources, Notes & Archive Store */}
         {!isSidebarCollapsed && (
           <div
             className={`${
               mobileView === 'sources' ? 'block w-full' : 'hidden'
-            } lg:block lg:w-[340px] xl:w-[370px] shrink-0 h-full min-h-0`}
+            } lg:block lg:w-[300px] xl:w-[340px] shrink-0 h-full min-h-0`}
           >
             <SourcesPanel
               activeNotebookId={activeNotebook.id}
@@ -1116,15 +1342,16 @@ export default function App() {
               onDeleteNote={handleDeleteNote}
               onConvertNoteToSource={handleConvertNoteToSource}
               onSelectCitation={handleSelectCitation}
+              onSendNoteToStudio={handleSendNoteToStudio}
             />
           </div>
         )}
 
-        {/* Right / Main Pane: Grounded Chat */}
+        {/* Center Pane: Grounded Chat */}
         <div
           className={`${
             mobileView === 'chat' ? 'block w-full' : 'hidden'
-          } lg:block flex-1 min-w-0 h-full min-h-0`}
+          } lg:block flex-1 min-w-0 lg:min-w-[285px] h-full min-h-0`}
         >
           <ChatPanel
             notebook={activeNotebook}
@@ -1132,13 +1359,17 @@ export default function App() {
             isSending={isSending}
             retrievalPhase={retrievalPhase}
             streamingContent={streamingContent}
+            streamingThought={streamingThought}
             isSummarizing={isSummarizing}
             isSidebarCollapsed={isSidebarCollapsed}
             onExpandSidebar={() => setIsSidebarCollapsed(false)}
+            isStudioCollapsed={isStudioCollapsed}
+            onExpandStudio={() => setIsStudioCollapsed(false)}
             onSendMessage={handleSendMessage}
             onStopGeneration={handleStopGeneration}
             onRetryLastError={handleRetryLastError}
             onRefineRetrieval={handleRefineRetrieval}
+            onRateMessage={handleRateMessage}
             onClearChat={handleClearChat}
             onNewSession={handleNewSession}
             onSelectSession={handleSelectSession}
@@ -1155,6 +1386,39 @@ export default function App() {
             onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
           />
         </div>
+
+        {/* Right Pane: Interactive Studio */}
+        {!isStudioCollapsed && (
+          <div
+            className={`${
+              mobileView === 'studio' ? 'block w-full' : 'hidden'
+            } lg:block lg:w-[320px] xl:w-[375px] shrink-0 h-full min-h-0`}
+          >
+            <StudioPanel
+              notebook={activeNotebook}
+              notes={activeNotes}
+              artifacts={activeStudioArtifacts}
+              selectedArtifactId={selectedStudioArtifactId}
+              isGenerating={isGeneratingStudio}
+              generatingType={generatingStudioType}
+              generationStatus={studioStatus}
+              generationError={studioError}
+              initialFocusPrompt={studioInitialFocusPrompt}
+              onConsumeInitialFocusPrompt={() => setStudioInitialFocusPrompt('')}
+              onSelectArtifact={setSelectedStudioArtifactId}
+              onGenerateArtifact={(req) => void handleGenerateStudioArtifact(req)}
+              onCancelGeneration={handleCancelStudioGeneration}
+              onDeleteArtifact={handleDeleteStudioArtifact}
+              onSaveArtifactToNote={handleSaveArtifactToNote}
+              onConvertArtifactToSource={handleConvertArtifactToSource}
+              onUpdateArtifact={handleUpdateStudioArtifact}
+              onCollapsePanel={() => setIsStudioCollapsed(true)}
+              apiKeyCount={apiKeyCount}
+              proxyConfigured={proxyConfigured}
+              onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
+            />
+          </div>
+        )}
       </div>
 
       <ConfigureChatModal

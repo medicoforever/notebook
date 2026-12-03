@@ -61,6 +61,11 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  thoughtSummary?: string;
+  feedback?: {
+    rating: 'up' | 'down';
+    reason?: string;
+  };
   citations?: Citation[];
   insufficientContext?: boolean;
   usedSourceCount?: number;
@@ -140,4 +145,77 @@ export interface ActiveCitationFocus {
   exactQuote: string;
   citationIndex: number;
   nonce: number;
+}
+
+export type StudioArtifactType =
+  | 'audio_overview'
+  | 'briefing_doc'
+  | 'study_guide'
+  | 'quiz'
+  | 'flashcards'
+  | 'mind_map'
+  | 'data_table';
+
+export type AudioOverviewFormat = 'Deep Dive' | 'Brief' | 'Critique' | 'Debate' | 'Lecture';
+export type AudioOverviewLength = 'Short' | 'Default' | 'Long';
+
+export interface StudioQuizItem {
+  id: string;
+  question: string;
+  options: string[];
+  correctIndex: number;
+  explanation: string;
+  hint?: string;
+}
+
+export interface StudioFlashcardItem {
+  id: string;
+  front: string;
+  back: string;
+  tag?: string;
+}
+
+export interface StudioMindMapNode {
+  id: string;
+  label: string;
+  summary?: string;
+  children?: StudioMindMapNode[];
+}
+
+export interface StudioDataTable {
+  columns: string[];
+  rows: string[][];
+}
+
+export interface StudioAudioTurn {
+  speaker: 'Host A' | 'Host B' | string;
+  text: string;
+}
+
+export interface StudioAudioChapter {
+  title: string;
+  summary?: string;
+  startSec?: number;
+  endSec?: number;
+}
+
+export interface StudioArtifact {
+  id: string;
+  notebookId: string;
+  type: StudioArtifactType;
+  title: string;
+  subtitle: string;
+  createdAt: string;
+  markdownContent?: string;
+  quizItems?: StudioQuizItem[];
+  flashcardItems?: StudioFlashcardItem[];
+  mindMapRoot?: StudioMindMapNode;
+  tableData?: StudioDataTable;
+  audioFormat?: AudioOverviewFormat;
+  audioScript?: StudioAudioTurn[];
+  audioTranscript?: string;
+  audioChapters?: StudioAudioChapter[];
+  audioDataUrl?: string;
+  audioDurationSec?: number;
+  error?: string;
 }

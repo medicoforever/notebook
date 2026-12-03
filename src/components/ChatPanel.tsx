@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowUp,
   BookMarked,
+  Brain,
   Check,
   ChevronDown,
   ChevronUp,
@@ -14,13 +15,17 @@ import {
   Key,
   MessageSquarePlus,
   PanelLeftOpen,
+  PanelRightOpen,
   Pin,
   Printer,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
   Square,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
+  X,
 } from 'lucide-react';
 import { buildCombinedArchivePlan } from '../data/notebookCatalog';
 import { getAgenticRetrievalConfig } from '../services/geminiKeyManager';
@@ -42,13 +47,17 @@ interface ChatPanelProps {
   isSending: boolean;
   retrievalPhase?: string;
   streamingContent?: string;
+  streamingThought?: string;
   isSummarizing: boolean;
   isSidebarCollapsed: boolean;
   onExpandSidebar: () => void;
+  isStudioCollapsed?: boolean;
+  onExpandStudio?: () => void;
   onSendMessage: (question: string) => void;
   onStopGeneration?: () => void;
   onRetryLastError: (failedAssistantMsgId: string) => void;
   onRefineRetrieval?: (assistantMsgId: string) => void;
+  onRateMessage?: (messageId: string, feedback: ChatMessage['feedback']) => void;
   onClearChat: () => void;
   onNewSession?: () => void;
   onSelectSession?: (sessionId: string) => void;
@@ -137,6 +146,69 @@ function printReportSafely(notebookTitle: string, cleanReport: string): void {
   win.print();
 }
 
+const POSITIVE_FEEDBACK_CHIPS = [
+  'Factually correct',
+  'Easy to understand',
+  'Informative',
+] as const;
+
+const NEGATIVE_FEEDBACK_CHIPS = [
+  'Made-up',
+  'Irrelevant',
+  'Missed findings',
+  'Partially incorrect',
+] as const;
+
+function ThinkingTraceView({
+  thought,
+  isStreaming = false,
+}: {
+  thought: string;
+  isStreaming?: boolean;
+}) {
+  // Matches NotebookLM <thinking-chain-view>: default collapsed (false)
+  const [isExpanded, setIsExpanded] = useState(false);
+
+  if (!thought.trim() && !isStreaming) return null;
+
+  return (
+    <div className="rounded-xl border border-slate-200/90 bg-[#F8FAFC] overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setIsExpanded((prev) => !prev)}
+        aria-expanded={isExpanded}
+        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1A73E8]"
+      >
+        <span className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+          <Brain
+            className={`w-3.5 h-3.5 shrink-0 ${
+              isStreaming ? 'text-[#1A73E8] animate-pulse' : 'text-slate-500'
+            }`}
+          />
+          <span className={isStreaming ? 'text-[#0B57D0] animate-pulse' : 'text-slate-700'}>
+            {isStreaming ? 'Thinking...' : 'Thoughts'}
+          </span>
+        </span>
+        {isExpanded ? (
+          <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        ) : (
+          <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        )}
+      </button>
+
+      {isExpanded && (
+        <div className="px-3.5 pb-3 pt-1 border-t border-slate-200/70 max-h-72 overflow-y-auto notebook-scroll text-xs leading-relaxed text-slate-600">
+          {thought.trim() ? (
+            <div className="whitespace-pre-wrap break-words font-sans">{thought.trim()}</div>
+          ) : (
+            <p className="italic text-slate-400">Synthesizing reasoning steps...</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface AssistantMessageCardProps {
   notebookTitle: string;
   message: ChatMessage;
@@ -146,6 +218,7 @@ interface AssistantMessageCardProps {
   onSelectCitation: (citation: Citation) => void;
   onInspectArchiveSource?: (source: Source) => void;
   onSaveToNote?: (message: ChatMessage) => void;
+  onRateMessage?: (messageId: string, feedback: ChatMessage['feedback']) => void;
   onSendFollowUp: (question: string) => void;
   onRetry: (id: string) => void;
   onRefineRetrieval?: (id: string) => void;
@@ -160,6 +233,7 @@ function AssistantMessageCard({
   onSelectCitation,
   onInspectArchiveSource,
   onSaveToNote,
+  onRateMessage,
   onSendFollowUp,
   onRetry,
   onRefineRetrieval,
@@ -172,6 +246,7 @@ function AssistantMessageCard({
   const [copiedClean, setCopiedClean] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [showCitationsList, setShowCitationsList] = useState(false);
+  const [showFeedbackChips, setShowFeedbackChips] = useState(false);
   const [showReferencedSources, setShowReferencedSources] = useState(
     citations.length === 0 && referencedSources.length > 0
   );
@@ -204,6 +279,30 @@ function AssistantMessageCard({
     window.setTimeout(() => setPinned(false), 2000);
   };
 
+  const handleThumbClick = (rating: 'up' | 'down') => {
+    if (!onRateMessage) return;
+    if (message.feedback?.rating === rating) {
+      if (showFeedbackChips) {
+        onRateMessage(message.id, undefined);
+        setShowFeedbackChips(false);
+      } else {
+        setShowFeedbackChips(true);
+      }
+      return;
+    }
+    onRateMessage(message.id, { rating });
+    setShowFeedbackChips(true);
+  };
+
+  const handleChipClick = (chip: string) => {
+    if (!onRateMessage || !message.feedback) return;
+    const nextReason = message.feedback.reason === chip ? undefined : chip;
+    onRateMessage(message.id, {
+      rating: message.feedback.rating,
+      ...(nextReason ? { reason: nextReason } : {}),
+    });
+  };
+
   if (message.error) {
     return (
       <div
@@ -229,6 +328,13 @@ function AssistantMessageCard({
     );
   }
 
+  const activeChips =
+    message.feedback?.rating === 'up'
+      ? POSITIVE_FEEDBACK_CHIPS
+      : message.feedback?.rating === 'down'
+        ? NEGATIVE_FEEDBACK_CHIPS
+        : [];
+
   return (
     <div className="space-y-3">
       {message.insufficientContext && (
@@ -239,6 +345,10 @@ function AssistantMessageCard({
             selected sources.
           </span>
         </div>
+      )}
+
+      {message.thoughtSummary && (
+        <ThinkingTraceView thought={message.thoughtSummary} isStreaming={false} />
       )}
 
       <MarkdownWithCitations
@@ -358,6 +468,52 @@ function AssistantMessageCard({
           </button>
         )}
 
+        {onRateMessage && (
+          <div className="inline-flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => handleThumbClick('up')}
+              aria-label="Good response"
+              aria-pressed={message.feedback?.rating === 'up'}
+              title="Good response"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] ${
+                message.feedback?.rating === 'up'
+                  ? 'bg-emerald-50 text-emerald-700 font-medium'
+                  : 'hover:text-slate-800 hover:bg-slate-100'
+              }`}
+            >
+              <ThumbsUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleThumbClick('down')}
+              aria-label="Bad response"
+              aria-pressed={message.feedback?.rating === 'down'}
+              title="Bad response"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] ${
+                message.feedback?.rating === 'down'
+                  ? 'bg-rose-50 text-rose-700 font-medium'
+                  : 'hover:text-slate-800 hover:bg-slate-100'
+              }`}
+            >
+              <ThumbsDown className="w-3.5 h-3.5" />
+            </button>
+            {message.feedback?.reason && !showFeedbackChips && (
+              <button
+                type="button"
+                onClick={() => setShowFeedbackChips(true)}
+                className={`ml-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium border transition-colors ${
+                  message.feedback.rating === 'up'
+                    ? 'bg-emerald-50/70 text-emerald-700 border-emerald-200'
+                    : 'bg-rose-50/70 text-rose-700 border-rose-200'
+                }`}
+              >
+                {message.feedback.reason}
+              </button>
+            )}
+          </div>
+        )}
+
         {typeof message.usedSourceCount === 'number' && (
           <span className="text-slate-400 tabular-nums">
             {message.retrievalMode === 'file-search'
@@ -372,6 +528,43 @@ function AssistantMessageCard({
           </span>
         )}
       </div>
+
+      {/* Compact Feedback Rating Chips */}
+      {onRateMessage && showFeedbackChips && message.feedback && (
+        <div className="rounded-xl border border-slate-200/90 bg-[#F8FAFC] px-3 py-2 flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-slate-500 mr-1">
+            {message.feedback.rating === 'up' ? 'What worked well?' : 'What went wrong?'}
+          </span>
+          {activeChips.map((chip) => {
+            const selected = message.feedback?.reason === chip;
+            return (
+              <button
+                key={chip}
+                type="button"
+                onClick={() => handleChipClick(chip)}
+                aria-pressed={selected}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                  selected
+                    ? message.feedback?.rating === 'up'
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-rose-600 text-white border-rose-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                {chip}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setShowFeedbackChips(false)}
+            aria-label="Close rating chips"
+            className="ml-auto p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/60"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
 
       {/* Collapsible Referenced Archive Templates (Turn-1 Provenance without [N] clutter) */}
       {referencedSources.length > 0 && (
@@ -473,13 +666,17 @@ export function ChatPanel({
   isSending,
   retrievalPhase = '',
   streamingContent = '',
+  streamingThought = '',
   isSummarizing,
   isSidebarCollapsed,
   onExpandSidebar,
+  isStudioCollapsed = false,
+  onExpandStudio,
   onSendMessage,
   onStopGeneration,
   onRetryLastError,
   onRefineRetrieval,
+  onRateMessage,
   onClearChat,
   onNewSession,
   onSelectSession,
@@ -516,7 +713,7 @@ export function ChatPanel({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [notebook.messages.length, isSending, streamingContent, retrievalPhase]);
+  }, [notebook.messages.length, isSending, streamingContent, streamingThought, retrievalPhase]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -716,6 +913,18 @@ export function ChatPanel({
               <span>Clear chat</span>
             </button>
           )}
+
+          {isStudioCollapsed && onExpandStudio && (
+            <button
+              type="button"
+              onClick={onExpandStudio}
+              aria-label="Expand Studio panel"
+              title="Open Studio panel"
+              className="hidden lg:inline-flex p-1.5 rounded-lg text-slate-500 hover:text-[#1A73E8] hover:bg-[#E8F0FE]/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+            >
+              <PanelRightOpen className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -888,6 +1097,7 @@ export function ChatPanel({
                         onSelectCitation={onSelectCitation}
                         onInspectArchiveSource={onInspectArchiveSource}
                         onSaveToNote={onSaveToNote}
+                        onRateMessage={onRateMessage}
                         onSendFollowUp={sendWithAuthCheck}
                         onRetry={onRetryLastError}
                         onRefineRetrieval={onRefineRetrieval}
@@ -905,7 +1115,9 @@ export function ChatPanel({
                           {retrievalPhase ||
                             (streamingContent
                               ? 'Streaming response...'
-                              : 'Checking selected sources and verifying citations...')}
+                              : streamingThought
+                                ? 'Thinking...'
+                                : 'Checking selected sources and verifying citations...')}
                         </span>
                       </div>
 
@@ -920,6 +1132,13 @@ export function ChatPanel({
                         </button>
                       )}
                     </div>
+
+                    {streamingThought.trim().length > 0 && (
+                      <ThinkingTraceView
+                        thought={streamingThought}
+                        isStreaming={!streamingContent}
+                      />
+                    )}
 
                     {streamingContent ? (
                       <MarkdownWithCitations

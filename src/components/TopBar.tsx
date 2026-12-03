@@ -4,7 +4,9 @@ import {
   Check,
   ChevronDown,
   Key,
+  LayoutPanelLeft,
   Search,
+  Sparkles,
 } from 'lucide-react';
 import type { Notebook } from '../types/notebook';
 import { ModelSelector } from './ModelSelector';
@@ -17,6 +19,9 @@ interface TopBarProps {
   proxyConfigured?: boolean;
   onOpenApiKeyModal: () => void;
   onModelChanged?: (modelId: string) => void;
+  isStudioOpen?: boolean;
+  onToggleStudio?: () => void;
+  studioArtifactCount?: number;
 }
 
 const CATEGORY_TABS = ['All', 'MRI', 'CT', 'US', 'X-Ray', 'Other'] as const;
@@ -29,6 +34,9 @@ export function TopBar({
   proxyConfigured = false,
   onOpenApiKeyModal,
   onModelChanged,
+  isStudioOpen = true,
+  onToggleStudio,
+  studioArtifactCount = 0,
 }: TopBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -196,8 +204,34 @@ export function TopBar({
         </div>
       </div>
 
-      {/* Zone 2 & 3: Model Selector & API Keys */}
-      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+      {/* Zone 2 & 3: Studio Toggle, Model Selector & API Keys */}
+      <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+        {onToggleStudio && (
+          <button
+            type="button"
+            onClick={onToggleStudio}
+            aria-pressed={isStudioOpen}
+            title={isStudioOpen ? 'Collapse Studio panel' : 'Open Studio panel'}
+            className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] ${
+              isStudioOpen
+                ? 'bg-[#E8F0FE] text-[#1A73E8] border-[#1A73E8]/35'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            {isStudioOpen ? (
+              <Sparkles className="w-3.5 h-3.5 text-[#1A73E8] shrink-0" />
+            ) : (
+              <LayoutPanelLeft className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            )}
+            <span>Studio</span>
+            {studioArtifactCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold tabular-nums bg-white/90 text-[#1A73E8] border border-[#1A73E8]/20">
+                {studioArtifactCount}
+              </span>
+            )}
+          </button>
+        )}
+
         <ModelSelector onModelChanged={onModelChanged} />
 
         {apiKeyCount === 0 && !proxyConfigured ? (

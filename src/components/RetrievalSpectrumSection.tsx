@@ -412,15 +412,15 @@ export function RetrievalSpectrumSection({
               </div>
               <input
                 type="range"
-                min={8}
-                max={36}
-                step={2}
+                min={1}
+                max={50}
+                step={1}
                 value={tuning.fileSearchTopK}
                 onChange={(e) => updateCustomField('fileSearchTopK', Number(e.target.value))}
                 className="w-full accent-[#1A73E8]"
               />
               <p className="text-[10.5px] text-slate-600 leading-snug">
-                Used only in <strong>Gemini File Search API</strong> mode. Set 24–32 for multi-finding cases.
+                Used only in <strong>Gemini File Search API</strong> mode (1–50 chunks). Set 24–36 for multi-finding cases.
               </p>
             </div>
 

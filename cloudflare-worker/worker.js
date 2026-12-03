@@ -10,9 +10,10 @@
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 const RETRIEVER_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-robotics-er-2-preview',
   'gemini-3-flash-preview',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash',
 ];
 
 function isOriginAllowed(origin, env) {
@@ -179,7 +180,7 @@ async function handleArchiveRetrieve(request, env, headers) {
         };
       }
 
-      const topK = Math.max(4, Math.min(36, Number(item.topK) || 16));
+      const topK = Math.max(4, Math.min(50, Number(item.topK) || 16));
       const fsTool = {
         fileSearchStoreNames: [item.storeName],
         topK,
@@ -187,20 +188,22 @@ async function handleArchiveRetrieve(request, env, headers) {
       if (item.metadataFilter && typeof item.metadataFilter === 'string') {
         fsTool.metadataFilter = item.metadataFilter;
       }
-      const payload = {
+      const basePayload = {
         contents: [{ role: 'user', parts: [{ text: String(item.query || '') }] }],
         tools: [{ fileSearch: fsTool }],
-        generationConfig: {
-          thinkingConfig: { thinkingLevel: 'MINIMAL' },
-        },
       };
+
+      let fallbackSummaryResult = null;
 
       for (const rModel of RETRIEVER_MODELS) {
         try {
-          const modelCfg =
-            rModel.startsWith('gemini-2.5')
-              ? { ...payload, generationConfig: { thinkingConfig: { thinkingBudget: 0 } } }
-              : payload;
+          const thinkingConfig = rModel.startsWith('gemini-2.5')
+            ? { thinkingBudget: 0, includeThoughts: false }
+            : { thinkingLevel: 'MINIMAL', includeThoughts: false };
+          const modelCfg = {
+            ...basePayload,
+            generationConfig: { thinkingConfig },
+          };
 
           const res = await fetch(`${GEMINI_BASE}/models/${rModel}:generateContent?key=${apiKey}`, {
             method: 'POST',
@@ -224,7 +227,7 @@ async function handleArchiveRetrieve(request, env, headers) {
                 .trim()
             : '';
 
-          if (chunks.length > 0 || summaryText) {
+          if (chunks.length > 0) {
             return {
               storeId: item.storeId,
               storeName: item.storeName,
@@ -233,9 +236,22 @@ async function handleArchiveRetrieve(request, env, headers) {
               modelUsed: rModel,
             };
           }
+          if (!fallbackSummaryResult && summaryText) {
+            fallbackSummaryResult = {
+              storeId: item.storeId,
+              storeName: item.storeName,
+              chunks: [],
+              summaryText,
+              modelUsed: rModel,
+            };
+          }
         } catch {
           // Try next fallback retriever model
         }
+      }
+
+      if (fallbackSummaryResult) {
+        return fallbackSummaryResult;
       }
 
       return {

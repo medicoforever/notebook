@@ -105,3 +105,24 @@ test('buildVirtualSourcesFromArchiveChunks splits packed chunks into per-report 
   assert.equal(fallback.length, 1);
   assert.equal(fallback[0].id, 'k1_mri_msk_x_R1_summary');
 });
+
+test('stitchReportSegments prepends missing header from continuation chunk and deduplicates identical reports', () => {
+  const headlessBody = [
+    'Complete tear of posterior horn of medial meniscus is seen.',
+    'IMPRESSION:',
+    '- Medial meniscal tear.',
+  ].join('\n');
+
+  const headChunk = [
+    '=== KNEE (L) MRI ===',
+    'Technique: Sagittal PD FS, axial T2.',
+    'Complete tear of posterior horn of medial meniscus is seen.',
+  ].join('\n');
+
+  const stitched = stitchReportSegments([headlessBody], [headChunk]);
+  assert.equal(stitched.length, 1);
+  assert.equal(stitched[0].title, 'KNEE (L) MRI');
+  assert.equal(stitched[0].hasHeader, true);
+  assert.equal(stitched[0].hasImpression, true);
+  assert.ok(stitched[0].fullText.includes('Technique: Sagittal PD FS'));
+});

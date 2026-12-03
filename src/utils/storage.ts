@@ -5,6 +5,8 @@ import type {
   SavedNote,
   Source,
   SourceGuide,
+  StudioArtifact,
+  StudioArtifactType,
 } from '../types/notebook';
 import {
   BUILTIN_NOTEBOOK_CATALOG,
@@ -16,7 +18,7 @@ const WORKSPACE_STORAGE_KEY_V3 = 'sourcenotebook_workspace_v3';
 const LEGACY_KEYS = ['sourcenotebook_state_v1', 'sourcenotebook_workspace_v2'];
 
 const IDB_NAME = 'SourceNotebookDB';
-const IDB_VERSION = 5;
+const IDB_VERSION = 6;
 const IDB_STORE = 'state';
 const IDB_WORKSPACE_STORE = 'workspace';
 const IDB_EMBEDDINGS_STORE = 'embeddings';
@@ -24,6 +26,7 @@ const IDB_PDF_BLOBS_STORE = 'pdfBlobs';
 const IDB_NOTES_STORE = 'notes';
 const IDB_SOURCE_GUIDES_STORE = 'sourceGuides';
 const IDB_SESSIONS_STORE = 'sessions';
+const IDB_STUDIO_ARTIFACTS_STORE = 'studioArtifacts';
 const IDB_WORKSPACE_KEY = 'workspace_v3';
 
 export interface NotebookSessionsState {
@@ -82,6 +85,9 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(IDB_SESSIONS_STORE)) {
         db.createObjectStore(IDB_SESSIONS_STORE);
+      }
+      if (!db.objectStoreNames.contains(IDB_STUDIO_ARTIFACTS_STORE)) {
+        db.createObjectStore(IDB_STUDIO_ARTIFACTS_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -446,4 +452,61 @@ export async function saveSessionsForNotebookToIDB(
   sessionsState: NotebookSessionsState
 ): Promise<void> {
   await putStoreEntry(IDB_SESSIONS_STORE, notebookId, sessionsState);
+}
+
+const VALID_STUDIO_ARTIFACT_TYPES = new Set<StudioArtifactType>([
+  'audio_overview',
+  'briefing_doc',
+  'study_guide',
+  'quiz',
+  'flashcards',
+  'mind_map',
+  'data_table',
+]);
+
+/**
+ * Pure sanitization helper for persisted Studio artifacts keyed by notebook ID.
+ */
+export function sanitizeStudioArtifactsMap(
+  raw: unknown
+): Record<string, StudioArtifact[]> {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: Record<string, StudioArtifact[]> = {};
+  for (const [nbId, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(list)) continue;
+    const valid = list.filter(
+      (item): item is StudioArtifact =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as StudioArtifact).id === 'string' &&
+        typeof (item as StudioArtifact).title === 'string' &&
+        VALID_STUDIO_ARTIFACT_TYPES.has((item as StudioArtifact).type)
+    );
+    if (valid.length > 0) {
+      out[nbId] = valid.map((item) => ({
+        ...item,
+        notebookId: item.notebookId || nbId,
+        subtitle: typeof item.subtitle === 'string' ? item.subtitle : '',
+        createdAt:
+          typeof item.createdAt === 'string' && item.createdAt
+            ? item.createdAt
+            : new Date().toISOString(),
+      }));
+    }
+  }
+  return out;
+}
+
+export async function loadStudioArtifactsByNotebookFromIDB(): Promise<
+  Record<string, StudioArtifact[]>
+> {
+  const raw = await readAllStoreEntries<StudioArtifact[]>(IDB_STUDIO_ARTIFACTS_STORE);
+  return sanitizeStudioArtifactsMap(raw);
+}
+
+export async function saveStudioArtifactsForNotebookToIDB(
+  notebookId: string,
+  artifacts: StudioArtifact[]
+): Promise<void> {
+  await putStoreEntry(IDB_STUDIO_ARTIFACTS_STORE, notebookId, artifacts);
 }
