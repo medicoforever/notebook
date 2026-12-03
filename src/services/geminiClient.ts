@@ -30,7 +30,10 @@ import {
   buildContextualArchiveRetrievalQuery,
   buildDraftingFollowUpQuestions,
   buildGroundedSystemInstruction,
+  buildIndexedSourceContextBlock,
   buildMultiTurnConversationContents,
+  buildNotebookLmDraftingSystemInstruction,
+  buildNotebookLmQaSystemInstruction,
   buildSourceContextBlock,
   validateCustomInstructions,
 } from '../utils/promptBuilder';
@@ -42,9 +45,9 @@ import {
   preFilterLexicalCandidates,
   preFilterMultiFindingCandidates,
   resolveAdaptiveRetrievalParams,
+  resolveMarkdownCitationsFromRefs,
   selectGroundedPassages,
   selectMultiFindingPassages,
-  verifyAndAlignCitations,
 } from '../utils/hybridRag';
 import { findQuoteRange, segmentSourceText } from '../utils/sourceChunking';
 import {
@@ -1257,7 +1260,7 @@ async function ensureFileSearchStoreForSources(
   return { storeNames, ownerKey: ownerRecord.key };
 }
 
-function resolveEffectiveThinkingLevel(
+export function resolveEffectiveThinkingLevel(
   model: string,
   customInstructions: CustomInstructionsConfig,
   question: string
@@ -1278,7 +1281,10 @@ function resolveEffectiveThinkingLevel(
   ) {
     return 'minimal';
   }
-  if (model === 'gemini-4-hydrogen' || model === 'gemini-3.8-flash') {
+  if (model === 'gemini-4-hydrogen') {
+    return 'medium';
+  }
+  if (model === 'gemini-3.8-flash') {
     return 'low';
   }
   const combined = `${customInstructions.customText} ${question}`;
@@ -1351,6 +1357,115 @@ const FS_RETRIEVER_MODELS = [
   'gemini-3.5-flash-lite',
 ];
 
+const DEEP_FS_RETRIEVER_MODELS = [
+  'gemini-robotics-er-2-preview',
+  'gemini-2.5-flash',
+  'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
+];
+
+export interface ParallelArchiveQuerySlot {
+  label: string;
+  query: string;
+  topK: number;
+  preferDeepRetriever: boolean;
+}
+
+/**
+ * Builds parallel File Search query slots combining 1 deep template/negatives query
+ * (preferDeepRetriever: true) with focused decomposed clinical finding batches.
+ */
+export function buildParallelArchiveQueries(params: {
+  rawQuestion: string;
+  contextualQuestion: string;
+  decomposed: string[];
+  draftingMode: boolean;
+  isFollowUp: boolean;
+  fileSearchTopK?: number;
+  maxStoreRequests?: number;
+}): ParallelArchiveQuerySlot[] {
+  const topK = Math.max(params.fileSearchTopK ?? 40, 36);
+  const cleanQ =
+    extractRetrievalQuery(params.contextualQuestion) ||
+    extractRetrievalQuery(params.rawQuestion) ||
+    params.rawQuestion.trim();
+  const isTurn2PlusQa = params.isFollowUp && !params.draftingMode;
+
+  const deepQuery = isTurn2PlusQa
+    ? `Retrieve verbatim sample reports, pertinent negatives, secondary signs, and template checklist lines matching:\n${cleanQ.slice(0, 800)}`
+    : `Retrieve verbatim consultant sample reports including header, normal anatomy lines, pertinent negatives checklist, and IMPRESSION phrasing matching:\n${cleanQ.slice(0, 700)}`;
+
+  const slots: ParallelArchiveQuerySlot[] = [
+    {
+      label: 'Deep',
+      query: deepQuery,
+      topK,
+      preferDeepRetriever: true,
+    },
+  ];
+
+  const findings = params.decomposed.map((d) => d.trim()).filter(Boolean);
+  const formatFocusedQuery = (batchText: string): string =>
+    isTurn2PlusQa
+      ? `Retrieve verbatim sample reports, pertinent negatives, and template lines relevant to:\n${batchText}`
+      : `Retrieve verbatim sample radiology reports, section layouts, and IMPRESSION phrasings matching:\n${batchText}`;
+
+  if ((params.maxStoreRequests ?? 1) > 2) {
+    const batchText =
+      findings.length > 0
+        ? findings
+            .slice(0, 14)
+            .map((f, i) => `${i + 1}. ${f}`)
+            .join('\n')
+        : cleanQ.slice(0, 700);
+    slots.push({
+      label: 'R1_1',
+      query: formatFocusedQuery(batchText),
+      topK,
+      preferDeepRetriever: false,
+    });
+    return slots;
+  }
+
+  if (findings.length === 0) {
+    slots.push({
+      label: 'R1_1',
+      query: formatFocusedQuery(cleanQ.slice(0, 700)),
+      topK,
+      preferDeepRetriever: false,
+    });
+    return slots;
+  }
+
+  if (findings.length <= 4) {
+    findings.forEach((finding, idx) => {
+      slots.push({
+        label: `R1_${idx + 1}`,
+        query: formatFocusedQuery(finding),
+        topK,
+        preferDeepRetriever: false,
+      });
+    });
+    return slots;
+  }
+
+  const capped = findings.slice(0, 15);
+  const batchCount = 3;
+  const batchSize = Math.ceil(capped.length / batchCount);
+  for (let b = 0; b < batchCount; b++) {
+    const batch = capped.slice(b * batchSize, (b + 1) * batchSize);
+    if (batch.length === 0) continue;
+    slots.push({
+      label: `R1_${b + 1}`,
+      query: formatFocusedQuery(batch.map((f, i) => `${i + 1}. ${f}`).join('\n')),
+      topK,
+      preferDeepRetriever: false,
+    });
+  }
+
+  return slots;
+}
+
 function resolveArchivePlanRequests(params: {
   primaryNotebookId?: string;
   archiveMode?: ArchiveModeConfig;
@@ -1408,6 +1523,7 @@ async function executeArchiveFileSearchTargets(params: {
   roundLabel: string;
   seenChunkHashes: Set<string>;
   collectRawChunks?: string[];
+  preferDeepRetriever?: boolean;
   signal?: AbortSignal;
 }): Promise<Source[]> {
   const {
@@ -1420,9 +1536,11 @@ async function executeArchiveFileSearchTargets(params: {
     roundLabel,
     seenChunkHashes,
     collectRawChunks,
+    preferDeepRetriever = false,
     signal,
   } = params;
   throwIfAborted(signal);
+  const retrieverModels = preferDeepRetriever ? DEEP_FS_RETRIEVER_MODELS : FS_RETRIEVER_MODELS;
 
   const localTargets: Array<{
     req: CombinedArchiveRequestTarget & { store: ArchiveShardStore };
@@ -1444,8 +1562,10 @@ async function executeArchiveFileSearchTargets(params: {
       throwIfAborted(signal);
       const filter = req.metadataFilter?.trim() || undefined;
       let fallbackSummarySources: Source[] = [];
-      for (const rModel of FS_RETRIEVER_MODELS) {
+      for (const rModel of retrieverModels) {
         try {
+          const retrieverThinking: Exclude<ThinkingLevelOption, 'auto'> =
+            preferDeepRetriever && rModel === 'gemini-robotics-er-2-preview' ? 'low' : 'minimal';
           const body: Record<string, unknown> = {
             contents: [{ role: 'user', parts: [{ text: queryText }] }],
             tools: [
@@ -1458,7 +1578,7 @@ async function executeArchiveFileSearchTargets(params: {
               },
             ],
             generationConfig: {
-              thinkingConfig: buildThinkingConfigForModel(rModel, 'minimal', false),
+              thinkingConfig: buildThinkingConfigForModel(rModel, retrieverThinking, false),
             },
           };
           const resJson = await callGeminiGenerate(ownerKey, rModel, body, signal);
@@ -1537,6 +1657,7 @@ async function executeArchiveFileSearchTargets(params: {
                     storeName: target.store.storeName,
                     query: queryText,
                     topK,
+                    ...(preferDeepRetriever ? { preferDeepRetriever: true } : {}),
                     ...(target.metadataFilter?.trim()
                       ? { metadataFilter: target.metadataFilter.trim() }
                       : {}),
@@ -1588,6 +1709,18 @@ async function executeArchiveFileSearchTargets(params: {
 
   const [localRes, proxyRes] = await Promise.all([localPromise, proxyPromise]);
   return [...localRes.flat(), ...proxyRes];
+}
+
+function isFallbackEligibleError(err: unknown): boolean {
+  const status = (err as GeminiApiError)?.status;
+  const msg = err instanceof Error ? err.message : '';
+  return (
+    isStreamStallError(err) ||
+    status === 503 ||
+    status === 429 ||
+    status === 404 ||
+    /UNAVAILABLE|high demand|quota|not found|timed out|timeout|stalled/i.test(msg)
+  );
 }
 
 async function callGeminiWithModelFallback(params: {
@@ -1653,14 +1786,7 @@ async function callGeminiWithModelFallback(params: {
           lastErr = retryErr;
         }
       }
-      const retryStatus = (lastErr as GeminiApiError)?.status;
-      const retryMsg = lastErr instanceof Error ? lastErr.message : '';
-      const shouldFallback =
-        autoFallback &&
-        (retryStatus === 503 ||
-          retryStatus === 429 ||
-          retryStatus === 404 ||
-          /UNAVAILABLE|high demand|quota|not found/i.test(retryMsg));
+      const shouldFallback = autoFallback && isFallbackEligibleError(lastErr);
       if (!shouldFallback) {
         throw lastErr;
       }
@@ -1740,14 +1866,13 @@ export async function queryGroundedChatClient(params: {
     basePayload: Record<string, unknown>,
     baseGenConfig: Record<string, unknown>,
     forcedKey?: string,
-    streamJsonAnswerOnly = false
+    streamJsonAnswerOnly = false,
+    overrideThinkingLevel?: Exclude<ThinkingLevelOption, 'auto'>
   ) => {
     throwIfAborted(signal);
-    const modelThinkingLevel = resolveEffectiveThinkingLevel(
-      targetModel,
-      customInstructions,
-      question
-    );
+    const modelThinkingLevel =
+      overrideThinkingLevel ??
+      resolveEffectiveThinkingLevel(targetModel, customInstructions, question);
     const thinkingCfg = buildThinkingConfigForModel(targetModel, modelThinkingLevel);
     const payload = {
       ...basePayload,
@@ -1835,33 +1960,67 @@ export async function queryGroundedChatClient(params: {
     const candidates = autoFallback
       ? [primaryModel, ...pool.filter((m) => m !== primaryModel)]
       : [primaryModel];
+    const configuredThinking = getSelectedThinkingLevel();
 
     let lastErr: unknown;
     for (const candidateModel of candidates) {
       throwIfAborted(signal);
+      // When gemini-4-hydrogen falls back to gemini-robotics-er-2-preview during final synthesis,
+      // promote robotics from minimal -> medium so reasoning & citations stay rich (Arch F).
+      const fallbackOverrideThinking: Exclude<ThinkingLevelOption, 'auto'> | undefined =
+        !useFileSearchPool &&
+        candidateModel === 'gemini-robotics-er-2-preview' &&
+        primaryModel !== 'gemini-robotics-er-2-preview' &&
+        configuredThinking === 'auto'
+          ? 'medium'
+          : undefined;
+      const initialThinking =
+        fallbackOverrideThinking ??
+        resolveEffectiveThinkingLevel(candidateModel, customInstructions, question);
+
       try {
         const json = await tryGenerateForModel(
           candidateModel,
           basePayload,
           baseGenConfig,
           forcedKey,
-          streamJsonAnswerOnly
+          streamJsonAnswerOnly,
+          fallbackOverrideThinking
         );
         return { json, modelUsed: candidateModel };
       } catch (err) {
         if (isAbortError(err) || signal?.aborted) throw err;
         lastErr = err;
-        const status = (err as GeminiApiError)?.status;
-        const msg = err instanceof Error ? err.message : '';
-        const shouldFallbackModel =
-          autoFallback &&
-          (status === 503 ||
-            status === 429 ||
-            status === 404 ||
-            /UNAVAILABLE|high demand|quota|not found/i.test(msg));
-        if (!shouldFallbackModel) {
+        if (!autoFallback || !isFallbackEligibleError(err)) {
           throw err;
         }
+        if (
+          candidateModel === 'gemini-4-hydrogen' &&
+          (initialThinking === 'medium' || initialThinking === 'high')
+        ) {
+          console.warn(
+            `[Gemini Model Fallback] ${candidateModel} failed at ${initialThinking}; retrying once at low thinking...`
+          );
+          try {
+            const json = await tryGenerateForModel(
+              candidateModel,
+              basePayload,
+              baseGenConfig,
+              forcedKey,
+              streamJsonAnswerOnly,
+              'low'
+            );
+            return { json, modelUsed: candidateModel };
+          } catch (lowErr) {
+            if (isAbortError(lowErr) || signal?.aborted) throw lowErr;
+            lastErr = lowErr;
+            if (!isFallbackEligibleError(lowErr)) {
+              throw lowErr;
+            }
+          }
+        }
+        const status = (lastErr as GeminiApiError)?.status;
+        const msg = lastErr instanceof Error ? lastErr.message : '';
         console.warn(
           `[Gemini Model Fallback] ${candidateModel} unavailable (${status || msg}). Switching to next model...`
         );
@@ -1873,6 +2032,7 @@ export async function queryGroundedChatClient(params: {
   // Built-in Archive.db Sharded File Search Path (Multi-Notebook Plan + Modular Agentic RAG)
   let archiveVirtualSources: Source[] = [];
   let synthesisForcedKey: string | undefined;
+  let archiveScopeTitle: string | undefined;
   const retrievalNoteParts: string[] = [];
   const agenticCfg = getAgenticRetrievalConfig();
   const effectiveAgentic = forceAgenticDeepen
@@ -1925,6 +2085,7 @@ export async function queryGroundedChatClient(params: {
       archiveMode,
       distilledQuery: distilled,
     });
+    archiveScopeTitle = planRequests[0]?.notebookTitles?.[0];
 
     if (combinedNotebookCount > 1) {
       retrievalNoteParts.push(`Combined ${combinedNotebookCount} notebooks`);
@@ -1942,112 +2103,6 @@ export async function queryGroundedChatClient(params: {
       );
     }
 
-    const canDirectSingleStoreFs =
-      !runAgenticLoop &&
-      runnableRequests.length === 1 &&
-      keyByMask.has(runnableRequests[0].store.keyMask) &&
-      selectedSources.length === 0 &&
-      (FILE_SEARCH_FALLBACK_MODELS.includes(primaryModel) ||
-        primaryModel === 'gemini-2.5-flash' ||
-        primaryModel === 'gemini-robotics-er-2-preview');
-
-    if (canDirectSingleStoreFs) {
-      const targetReq = runnableRequests[0];
-      const ownerKey = keyByMask.get(targetReq.store.keyMask)!;
-      const singleFilter = targetReq.metadataFilter?.trim() || undefined;
-      const lengthInstruction =
-        customInstructions.responseLength === 'longer'
-          ? 'Provide a thorough, complete response.'
-          : customInstructions.responseLength === 'shorter'
-            ? 'Keep the response concise and tight.'
-            : 'Use an appropriate balanced length.';
-      const customTrim = customInstructions.customText.trim();
-      const fsSystem = draftingMode
-        ? [
-            ...(customTrim
-              ? ['MANDATORY USER CUSTOM INSTRUCTIONS:', customTrim, '']
-              : []),
-            'STYLE & GROUNDING RULES:',
-            '1. Retrieve sample reports from the archive.db File Search store and strictly mirror their structure, section labels, and medical lexicon.',
-            '2. Do NOT copy patient dates, patient IDs, ages/genders, or doctor signatures from sample reports.',
-            '3. Do NOT add artificial markdown headings (#, ##) or bold wrappers inside the drafted report unless present in the sample reports.',
-            `4. ${lengthInstruction}`,
-          ].join('\n')
-        : buildGroundedSystemInstruction(customInstructions, []);
-
-      const { json: fsJson, modelUsed: fsModelUsed } = await generateWithResilience(
-        {
-          systemInstruction: { parts: [{ text: fsSystem }] },
-          contents: buildMultiTurnConversationContents({
-            history,
-            currentUserPrompt: question,
-            maxTurns: 40,
-          }),
-          tools: [
-            {
-              fileSearch: {
-                fileSearchStoreNames: [targetReq.store.storeName],
-                topK: retrievalParams.fileSearchTopK,
-                ...(singleFilter ? { metadataFilter: singleFilter } : {}),
-              },
-            },
-          ],
-        },
-        {},
-        ownerKey,
-        true
-      );
-
-      const fsText = extractResponseText(fsJson);
-      if (!fsText) {
-        throw new Error('Archive File Search returned an empty answer.');
-      }
-      const fsThoughts = extractResponseThoughts(fsJson) || undefined;
-
-      const gmChunks: any[] = Array.isArray(
-        fsJson?.candidates?.[0]?.groundingMetadata?.groundingChunks
-      )
-        ? fsJson.candidates[0].groundingMetadata.groundingChunks
-        : [];
-      const retrievedChunkTexts = gmChunks
-        .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
-        .filter(Boolean);
-      const label = targetReq.notebookTitles.join(' + ');
-      const splitVirtualSources = buildVirtualSourcesFromArchiveChunks({
-        chunks: retrievedChunkTexts,
-        storeId: targetReq.store.id,
-        notebookLabel: label,
-        roundLabel: 'FS',
-      });
-
-      const allowFsCitations =
-        fileSearchCitationsEnabled && (!draftingMode || styleModeCitationsEnabled);
-      const fsGrounding =
-        allowFsCitations && splitVirtualSources.length > 0
-          ? buildCitationsFromGroundingMetadata(
-              fsText,
-              fsJson?.candidates?.[0]?.groundingMetadata,
-              splitVirtualSources
-            )
-          : { answer: fsText, citations: [] as Citation[] };
-
-      return {
-        answer: fsGrounding.answer,
-        ...(fsThoughts ? { thoughtSummary: fsThoughts } : {}),
-        insufficientContext: false,
-        citations: fsGrounding.citations,
-        usedSourceCount: Math.max(1, splitVirtualSources.length),
-        retrievalMode: 'file-search',
-        passagesUsed: gmChunks.length,
-        totalPassages: targetReq.store.reportCount,
-        modelUsed: fsModelUsed,
-        retrievalNote: retrievalNoteParts.join(' · ') || undefined,
-        retrievedSources: collectCitedSources(fsGrounding.citations, splitVirtualSources),
-        referencedSources: splitVirtualSources.slice(0, 12),
-        followUpQuestions: draftingMode ? buildDraftingFollowUpQuestions(fsGrounding.answer) : undefined,
-      };
-    }
-
     const graderModel =
       effectiveAgentic.agentModel === 'selected'
         ? primaryModel
@@ -2061,7 +2116,8 @@ export async function queryGroundedChatClient(params: {
       topK: number,
       roundLabel: string,
       seenChunkHashes: Set<string>,
-      collectRawChunks?: string[]
+      collectRawChunks?: string[],
+      preferDeepRetriever = false
     ): Promise<Source[]> =>
       executeArchiveFileSearchTargets({
         runnableRequests,
@@ -2073,6 +2129,7 @@ export async function queryGroundedChatClient(params: {
         roundLabel,
         seenChunkHashes,
         collectRawChunks,
+        preferDeepRetriever,
         signal,
       });
 
@@ -2080,13 +2137,24 @@ export async function queryGroundedChatClient(params: {
       contextualRetrievalQuestion,
       retrievalParams.maxSubQueries
     );
-    const fsRetrievalQuery = [
-      'Retrieve representative verbatim sample radiology reports, section layouts, normal negatives, and clinical phrasings matching these findings:',
-      ...decomposed.slice(0, 14).map((line, i) => `${i + 1}. ${line}`),
-    ].join('\n');
+    const subQueries = buildParallelArchiveQueries({
+      rawQuestion: question,
+      contextualQuestion: contextualRetrievalQuestion,
+      decomposed,
+      draftingMode,
+      isFollowUp: history.length > 0,
+      fileSearchTopK: retrievalParams.fileSearchTopK,
+      maxStoreRequests: runnableRequests.length,
+    });
 
     const seenChunkHashes = new Set<string>();
     const hasModelAccess = keyPool.length > 0 || hasPasscodeProxy;
+
+    if (streamingEnabled && onStreamDelta) {
+      onStreamDelta(
+        `*Searching archive across ${runnableRequests.length} store(s) (${subQueries.length} parallel queries)...*`
+      );
+    }
 
     // Option 1: HyDE (Hypothetical Consultant Report + Formal Lexicon Expansion) alongside Round 1
     let hydeSearchPromise: Promise<Source[]> = Promise.resolve([]);
@@ -2163,15 +2231,24 @@ export async function queryGroundedChatClient(params: {
       })();
     }
 
-    const r1Sources = await executeArchiveRetrievalPass(
-      fsRetrievalQuery,
-      retrievalParams.fileSearchTopK,
-      'R1',
-      seenChunkHashes,
-      rawArchiveChunkPool
-    );
-    const hydeSources = await hydeSearchPromise;
+    const [r1SourcesNested, hydeSources] = await Promise.all([
+      Promise.all(
+        subQueries.map((sq) =>
+          executeArchiveRetrievalPass(
+            sq.query,
+            sq.topK,
+            sq.label,
+            seenChunkHashes,
+            rawArchiveChunkPool,
+            sq.preferDeepRetriever
+          )
+        )
+      ),
+      hydeSearchPromise,
+    ]);
+    const r1Sources = r1SourcesNested.flat();
     archiveVirtualSources = [...r1Sources, ...hydeSources];
+    retrievalNoteParts.push(`${subQueries.length}x parallel FS`);
 
     if (archiveVirtualSources.length === 0 && selectedSources.length === 0) {
       throw new Error(
@@ -2643,380 +2720,171 @@ export async function queryGroundedChatClient(params: {
     }
   }
 
-  const sourceContextBlock = buildSourceContextBlock(selection.filteredSources);
+  const { contextBlock: indexedSourceContextBlock, refEntries } =
+    buildIndexedSourceContextBlock(selection.filteredSources);
   const referencedSourcesSample = selection.filteredSources.slice(0, 12);
 
-  if (draftingMode) {
-    const lengthInstruction =
-      customInstructions.responseLength === 'longer'
-        ? 'Provide a thorough, complete report and comprehensive feedback as requested.'
-        : customInstructions.responseLength === 'shorter'
-          ? 'Keep the response concise and tight.'
-          : 'Use an appropriate balanced length.';
+  const citationsEnabled = draftingMode ? styleModeCitationsEnabled : true;
+  const systemInstructionText = draftingMode
+    ? buildNotebookLmDraftingSystemInstruction({
+        config: customInstructions,
+        selectedSources: selection.filteredSources,
+        citationsEnabled,
+      })
+    : buildNotebookLmQaSystemInstruction({
+        config: customInstructions,
+        selectedSources: selection.filteredSources,
+        citationsEnabled,
+      });
 
-    const citationRule = styleModeCitationsEnabled
-      ? '4. Do NOT add artificial markdown headings (#, ##) or bold labels (**...**) unless present in samples. Include inline clickable [1], [2] citations referencing exact passages from SELECTED SOURCES that supplied the phrasing, template structure, or teaching points.'
-      : '4. Do NOT add artificial markdown headings (#, ##), bold labels (**...**), or [1]/[2] citation brackets inside a drafted report unless present in the uploaded sample reports or explicitly requested.';
+  const userPrompt = draftingMode
+    ? [
+        'RETRIEVED REFERENCE SAMPLES ([Source N]):',
+        indexedSourceContextBlock,
+        '',
+        'USER REQUEST:',
+        question,
+      ].join('\n')
+    : [
+        'SELECTED REFERENCE PASSAGES ([Source N]):',
+        indexedSourceContextBlock,
+        '',
+        'CURRENT USER QUESTION:',
+        question,
+      ].join('\n');
 
-    const customTrim = customInstructions.customText.trim();
-    const systemInstructionText = [
-      'You are an expert assistant following the user’s instructions and uploaded reference documents.',
-      '',
-      ...(customTrim
-        ? ['MANDATORY USER CUSTOM INSTRUCTIONS (HIGHEST PRIORITY):', customTrim, '']
-        : []),
-      'REFERENCE DOCUMENT & STYLE RULES:',
-      '1. Use the SELECTED SOURCES below as your template database for report structure, section labels, medical terminology, lexicon, and phrasing.',
-      '2. Preserve EVERY finding, measurement, quadrant, and clinical profile detail provided by the user while refining resident wording/typos into expert consultant phrasing.',
-      '3. Do NOT copy patient dates, patient IDs, ages/genders, or doctor names/signatures from the sample reports.',
-      citationRule,
-      '5. If the user explicitly asks for an additional section (e.g., "Attending Feedback & Teaching Points"), include it cleanly after the main output.',
-      `6. ${lengthInstruction}`,
-    ].join('\n');
-
-    const userPrompt = [
-      'RETRIEVED REFERENCE SAMPLES FROM SELECTED SOURCES:',
-      sourceContextBlock,
-      '',
-      'USER REQUEST:',
-      question,
-      ...(styleModeCitationsEnabled
-        ? [
-            '',
-            'Return a JSON object with "answer", "insufficientContext", "citations", and optional "followUpQuestions" (2-3 concise follow-up questions). Put your full formatted output in "answer" with [1], [2] markers and match exact sourceId, passageId, and verbatim exactQuote from RETRIEVED REFERENCE SAMPLES above.',
-          ]
-        : []),
-    ].join('\n');
-
-    const contentsPayload = buildMultiTurnConversationContents({
-      history,
-      currentUserPrompt: userPrompt,
-      maxTurns: 40,
-    });
-
-    if (styleModeCitationsEnabled) {
-      const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
-        {
-          systemInstruction: { parts: [{ text: systemInstructionText }] },
-          contents: contentsPayload,
-        },
-        {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              answer: {
-                type: 'STRING',
-                description:
-                  'Exact formatted report/response containing inline [1], [2] citation markers.',
-              },
-              insufficientContext: {
-                type: 'BOOLEAN',
-                description: 'False unless sources are completely irrelevant.',
-              },
-              citations: {
-                type: 'ARRAY',
-                items: {
-                  type: 'OBJECT',
-                  properties: {
-                    index: { type: 'INTEGER' },
-                    sourceId: { type: 'STRING' },
-                    passageId: { type: 'STRING' },
-                    exactQuote: { type: 'STRING' },
-                    explanation: { type: 'STRING' },
-                  },
-                  required: ['index', 'sourceId', 'passageId', 'exactQuote'],
-                },
-              },
-              followUpQuestions: {
-                type: 'ARRAY',
-                items: { type: 'STRING' },
-              },
-            },
-            required: ['answer', 'insufficientContext', 'citations'],
-          },
-        },
-        synthesisForcedKey,
-        false,
-        true
-      );
-
-      const rawCandidateText = extractResponseText(responseJson);
-      if (!rawCandidateText) {
-        throw new Error('Gemini returned an empty answer. Please try asking again.');
-      }
-      const thoughtSummary = extractResponseThoughts(responseJson) || undefined;
-
-      let parsed: {
-        answer?: string;
-        insufficientContext?: boolean;
-        citations?: Citation[];
-        followUpQuestions?: string[];
-      };
-      try {
-        parsed = JSON.parse(rawCandidateText);
-      } catch {
-        throw new Error('Could not parse structured citation JSON from Gemini response.');
-      }
-
-      const verifiedCitations = Array.isArray(parsed.citations)
-        ? verifyAndAlignCitations(parsed.citations, combinedSources)
-        : [];
-      const cleanAnswer = (parsed.answer ?? '').trim();
-      const followUps =
-        Array.isArray(parsed.followUpQuestions) && parsed.followUpQuestions.length > 0
-          ? parsed.followUpQuestions
-              .map((q) => String(q).trim())
-              .filter(Boolean)
-              .slice(0, 3)
-          : buildDraftingFollowUpQuestions(cleanAnswer);
-
-      return {
-        answer: cleanAnswer,
-        ...(thoughtSummary ? { thoughtSummary } : {}),
-        insufficientContext: Boolean(parsed.insufficientContext),
-        citations: verifiedCitations,
-        usedSourceCount: combinedSources.length,
-        retrievalMode: archiveVirtualSources.length > 0 ? 'file-search' : selection.mode,
-        passagesUsed: selection.passagesUsed,
-        totalPassages: selection.totalPassages,
-        modelUsed: actualModelUsed,
-        retrievalNote: retrievalNoteParts.join(' · ') || undefined,
-        retrievedSources: collectCitedSources(verifiedCitations, combinedSources),
-        referencedSources: referencedSourcesSample,
-        followUpQuestions: followUps,
-      };
-    }
-
-    const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
-      {
-        systemInstruction: { parts: [{ text: systemInstructionText }] },
-        contents: contentsPayload,
-      },
-      {},
-      synthesisForcedKey
-    );
-
-    let answerText = extractResponseText(responseJson);
-    if (!answerText) {
-      throw new Error('Gemini returned an empty answer. Please try asking again.');
-    }
-    let thoughtSummary = extractResponseThoughts(responseJson) || undefined;
-
-    // Stage 6: Optional Post-Draft Self-RAG Verification Hop
-    if (
-      runAgenticLoop &&
-      effectiveAgentic.enablePostDraftSelfRag &&
-      (getStoredApiKeys().length > 0 || isArchiveProxyConfigured())
-    ) {
-      const verifierModel =
-        effectiveAgentic.agentModel === 'selected'
-          ? primaryModel
-          : effectiveAgentic.agentModel === 'auto'
-            ? 'gemini-3-flash-preview'
-            : effectiveAgentic.agentModel;
-      try {
-        const selfRagCheck = await callAgentModel(
-          verifierModel,
-          {
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: [
-                      'Verify this drafted radiology response against the user prompt.',
-                      'Check if EVERY raw finding was included and refined, whether IMPRESSION is present, and whether "Attending Feedback & Teaching Points" was included if requested.',
-                      `USER PROMPT:\n${question.slice(0, 3000)}`,
-                      '',
-                      `DRAFTED OUTPUT:\n${answerText.slice(0, 9000)}`,
-                    ].join('\n'),
-                  },
-                ],
-              },
-            ],
-            generationConfig: {
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: 'OBJECT',
-                properties: {
-                  needsCorrection: { type: 'BOOLEAN' },
-                  gapNote: { type: 'STRING' },
-                },
-                required: ['needsCorrection', 'gapNote'],
-              },
-              thinkingConfig: buildThinkingConfigForModel(verifierModel, 'minimal'),
-            },
-          },
-          getStoredApiKeys().length > 0,
-          isArchiveProxyConfigured()
-        );
-        const parsedCheck = JSON.parse(extractResponseText(selfRagCheck) || '{}');
-        if (parsedCheck.needsCorrection && parsedCheck.gapNote) {
-          if (streamingEnabled && onStreamDelta) {
-            onStreamDelta(
-              `${answerText}\n\n---\n*Self-RAG Verification: correcting (${parsedCheck.gapNote})...*`
-            );
-          }
-          const repairRes = await generateWithResilience(
-            {
-              systemInstruction: { parts: [{ text: systemInstructionText }] },
-              contents: buildMultiTurnConversationContents({
-                history,
-                currentUserPrompt: `${userPrompt}\n\nPREVIOUS DRAFT HAD THIS GAP: ${parsedCheck.gapNote}\n\nRegenerate the complete polished response fixing this gap strictly.`,
-                maxTurns: 40,
-              }),
-            },
-            {},
-            synthesisForcedKey
-          );
-          const repaired = extractResponseText(repairRes.json);
-          if (repaired) {
-            answerText = repaired;
-            const repairedThoughts = extractResponseThoughts(repairRes.json);
-            if (repairedThoughts) thoughtSummary = repairedThoughts;
-            retrievalNoteParts.push(`Self-RAG polished (${parsedCheck.gapNote})`);
-          }
-        } else {
-          retrievalNoteParts.push('Self-RAG verified');
-        }
-      } catch (err) {
-        if (isAbortError(err) || signal?.aborted) throw err;
-        // Non-fatal: return verified Round 1 draft
-      }
-    }
-
-    return {
-      answer: answerText,
-      ...(thoughtSummary ? { thoughtSummary } : {}),
-      insufficientContext: false,
-      citations: [],
-      usedSourceCount: combinedSources.length,
-      retrievalMode: archiveVirtualSources.length > 0 ? 'file-search' : selection.mode,
-      passagesUsed: selection.passagesUsed,
-      totalPassages: selection.totalPassages,
-      modelUsed: actualModelUsed,
-      retrievalNote: retrievalNoteParts.join(' · ') || undefined,
-      referencedSources: referencedSourcesSample,
-      followUpQuestions: buildDraftingFollowUpQuestions(answerText),
-    };
-  }
-
-  const systemInstructionText = buildGroundedSystemInstruction(
-    customInstructions,
-    selection.filteredSources
-  );
-
-  const userPrompt = [
-    'SELECTED SOURCES:',
-    sourceContextBlock,
-    '',
-    'CURRENT USER QUESTION:',
-    question,
-    '',
-    'Return a JSON object with "answer", "insufficientContext", "citations", and optional "followUpQuestions" (2-3 short grounded follow-up questions). Cite every factual statement inline with [1], [2], etc., matching exact sourceId, passageId, and verbatim exactQuote from the SELECTED SOURCES above.',
-  ].join('\n');
+  const contentsPayload = buildMultiTurnConversationContents({
+    history,
+    currentUserPrompt: userPrompt,
+    maxTurns: 40,
+  });
 
   const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
     {
       systemInstruction: { parts: [{ text: systemInstructionText }] },
-      contents: buildMultiTurnConversationContents({
-        history,
-        currentUserPrompt: userPrompt,
-        maxTurns: 40,
-      }),
+      contents: contentsPayload,
     },
-    {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: 'OBJECT',
-        properties: {
-          answer: {
-            type: 'STRING',
-            description:
-              'Exact grounded markdown answer containing inline citation markers like [1], [2].',
-          },
-          insufficientContext: {
-            type: 'BOOLEAN',
-            description:
-              'True if the selected sources do not contain enough information to answer the question.',
-          },
-          citations: {
-            type: 'ARRAY',
-            description:
-              'List of verbatim citations corresponding to each [N] marker in the answer.',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                index: {
-                  type: 'INTEGER',
-                  description: '1-based citation number matching [index] in answer.',
-                },
-                sourceId: {
-                  type: 'STRING',
-                  description: 'Exact SOURCE_ID from the selected sources.',
-                },
-                passageId: {
-                  type: 'STRING',
-                  description: 'Exact passage identifier like P1, P2, etc.',
-                },
-                exactQuote: {
-                  type: 'STRING',
-                  description:
-                    'Verbatim substring copied directly from that passage supporting the claim.',
-                },
-                explanation: {
-                  type: 'STRING',
-                  description: 'Short note on how this excerpt supports the claim.',
-                },
-              },
-              required: ['index', 'sourceId', 'passageId', 'exactQuote'],
-            },
-          },
-          followUpQuestions: {
-            type: 'ARRAY',
-            description: '2 to 3 concise follow-up questions grounded in the sources.',
-            items: { type: 'STRING' },
-          },
-        },
-        required: ['answer', 'insufficientContext', 'citations'],
-      },
-    },
+    {},
     synthesisForcedKey,
     false,
-    true
+    false
   );
 
-  const rawCandidateText = extractResponseText(responseJson);
-
-  if (!rawCandidateText) {
+  let rawAnswer = extractResponseText(responseJson);
+  if (!rawAnswer) {
     throw new Error('Gemini returned an empty answer. Please try asking again.');
   }
-  const thoughtSummary = extractResponseThoughts(responseJson) || undefined;
+  let thoughtSummary = extractResponseThoughts(responseJson) || undefined;
 
-  let parsed: {
-    answer?: string;
-    insufficientContext?: boolean;
-    citations?: Citation[];
-    followUpQuestions?: string[];
-  };
-
-  try {
-    parsed = JSON.parse(rawCandidateText);
-  } catch {
-    throw new Error('Could not parse structured citation JSON from Gemini response.');
+  // Stage 6: Optional Post-Draft Self-RAG Verification Hop
+  if (
+    draftingMode &&
+    runAgenticLoop &&
+    effectiveAgentic.enablePostDraftSelfRag &&
+    (getStoredApiKeys().length > 0 || isArchiveProxyConfigured())
+  ) {
+    const verifierModel =
+      effectiveAgentic.agentModel === 'selected'
+        ? primaryModel
+        : effectiveAgentic.agentModel === 'auto'
+          ? 'gemini-3-flash-preview'
+          : effectiveAgentic.agentModel;
+    try {
+      const selfRagCheck = await callAgentModel(
+        verifierModel,
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: [
+                    'Verify this drafted radiology response against the user prompt.',
+                    'Check if EVERY raw finding was included and refined, whether IMPRESSION is present, and whether "Attending Feedback & Teaching Points" was included if requested.',
+                    `USER PROMPT:\n${question.slice(0, 3000)}`,
+                    '',
+                    `DRAFTED OUTPUT:\n${rawAnswer.slice(0, 9000)}`,
+                  ].join('\n'),
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: 'OBJECT',
+              properties: {
+                needsCorrection: { type: 'BOOLEAN' },
+                gapNote: { type: 'STRING' },
+              },
+              required: ['needsCorrection', 'gapNote'],
+            },
+            thinkingConfig: buildThinkingConfigForModel(verifierModel, 'minimal'),
+          },
+        },
+        getStoredApiKeys().length > 0,
+        isArchiveProxyConfigured()
+      );
+      const parsedCheck = JSON.parse(extractResponseText(selfRagCheck) || '{}');
+      if (parsedCheck.needsCorrection && parsedCheck.gapNote) {
+        if (streamingEnabled && onStreamDelta) {
+          onStreamDelta(
+            `${rawAnswer}\n\n---\n*Self-RAG Verification: correcting (${parsedCheck.gapNote})...*`
+          );
+        }
+        const repairRes = await generateWithResilience(
+          {
+            systemInstruction: { parts: [{ text: systemInstructionText }] },
+            contents: buildMultiTurnConversationContents({
+              history,
+              currentUserPrompt: `${userPrompt}\n\nPREVIOUS DRAFT HAD THIS GAP: ${parsedCheck.gapNote}\n\nRegenerate the complete polished plain Markdown response fixing this gap strictly.`,
+              maxTurns: 40,
+            }),
+          },
+          {},
+          synthesisForcedKey,
+          false,
+          false
+        );
+        const repaired = extractResponseText(repairRes.json);
+        if (repaired) {
+          rawAnswer = repaired;
+          const repairedThoughts = extractResponseThoughts(repairRes.json);
+          if (repairedThoughts) thoughtSummary = repairedThoughts;
+          retrievalNoteParts.push(`Self-RAG polished (${parsedCheck.gapNote})`);
+        }
+      } else {
+        retrievalNoteParts.push('Self-RAG verified');
+      }
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) throw err;
+      // Non-fatal: return verified Round 1 draft
+    }
   }
 
-  const verifiedCitations = Array.isArray(parsed.citations)
-    ? verifyAndAlignCitations(parsed.citations, combinedSources)
-    : [];
+  let finalAnswer = rawAnswer.trim();
+  let verifiedCitations: Citation[] = [];
+  if (citationsEnabled && refEntries.length > 0) {
+    const resolved = resolveMarkdownCitationsFromRefs(rawAnswer, refEntries);
+    finalAnswer = resolved.answer.trim();
+    verifiedCitations = resolved.citations;
+  }
 
   const citedSourcesList = collectCitedSources(verifiedCitations, combinedSources);
+  const insufficientContext =
+    !draftingMode &&
+    /\b(do not contain enough information|not enough information in the provided|cannot be answered from the provided|missing from the retrieved)\b/i.test(
+      finalAnswer
+    );
+  const followUpQuestions = buildDraftingFollowUpQuestions(
+    finalAnswer,
+    archiveScopeTitle
+  );
 
   return {
-    answer: (parsed.answer ?? '').trim(),
+    answer: finalAnswer,
     ...(thoughtSummary ? { thoughtSummary } : {}),
-    insufficientContext: Boolean(parsed.insufficientContext),
+    insufficientContext,
     citations: verifiedCitations,
     usedSourceCount: combinedSources.length,
     retrievalMode: archiveVirtualSources.length > 0 ? 'file-search' : selection.mode,
@@ -3027,12 +2895,7 @@ export async function queryGroundedChatClient(params: {
     retrievedSources: citedSourcesList,
     referencedSources:
       citedSourcesList.length > 0 ? citedSourcesList : referencedSourcesSample,
-    followUpQuestions: Array.isArray(parsed.followUpQuestions)
-      ? parsed.followUpQuestions
-          .map((q) => String(q).trim())
-          .filter(Boolean)
-          .slice(0, 3)
-      : undefined,
+    followUpQuestions,
   };
 }
 

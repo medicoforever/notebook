@@ -586,7 +586,11 @@ export default function App() {
             return;
           }
           const trimmed = partialText.trim();
-          if (/^\*(?:Agentic|Whole-Report Continuity|RankGPT Reranker)[^*]*\*$/.test(trimmed)) {
+          if (
+            /^\*(?:Searching archive|Agentic|Whole-Report Continuity|RankGPT Reranker)[^*]*\*$/.test(
+              trimmed
+            )
+          ) {
             setRetrievalPhase(trimmed.slice(1, -1));
             return;
           }

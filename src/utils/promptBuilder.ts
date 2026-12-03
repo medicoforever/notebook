@@ -1,5 +1,5 @@
 import type { CustomInstructionsConfig, Source } from '../types/notebook';
-import { extractRetrievalQuery } from './hybridRag';
+import { extractRetrievalQuery, type SourceRefEntry } from './hybridRag';
 
 export const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 10000;
 
@@ -45,6 +45,44 @@ export function buildSourceContextBlock(sources: Source[]): string {
       return `${header}\n${sourceInstr}PASSAGES:\n${passagesBlock}`;
     })
     .join('\n\n----------------------------------------\n\n');
+}
+
+/**
+ * Serializes selected sources into deterministically numbered [Ref N] blocks
+ * and returns the parallel SourceRefEntry array for client-side [N] citation resolution.
+ */
+export function buildIndexedSourceContextBlock(sources: Source[]): {
+  contextBlock: string;
+  refEntries: SourceRefEntry[];
+} {
+  const activeSources = sources.filter((s) => s.selected);
+  if (activeSources.length === 0) {
+    return { contextBlock: '', refEntries: [] };
+  }
+
+  const blocks: string[] = [];
+  const refEntries: SourceRefEntry[] = [];
+  let idx = 1;
+
+  for (const source of activeSources) {
+    const trimmedInstr = source.customInstructions.trim();
+    source.passages.forEach((passage, passageIdx) => {
+      const refIndex = idx++;
+      refEntries.push({ refIndex, source, passage });
+
+      const header = `[Source ${refIndex}] TITLE: ${source.title} | PASSAGE: ${passage.id}`;
+      const instrBlock =
+        passageIdx === 0 && trimmedInstr
+          ? `PER-SOURCE INSTRUCTIONS (MUST FOLLOW WHEN USING THIS SOURCE):\n${trimmedInstr}\n`
+          : '';
+      blocks.push(`${header}\n${instrBlock}${passage.text}`);
+    });
+  }
+
+  return {
+    contextBlock: blocks.join('\n\n---\n\n'),
+    refEntries,
+  };
 }
 
 /**
@@ -106,6 +144,115 @@ export function buildGroundedSystemInstruction(
     );
   }
 
+  return lines.join('\n');
+}
+
+function appendConfigGuidanceLines(
+  lines: string[],
+  config: CustomInstructionsConfig,
+  selectedSources: Source[]
+): void {
+  const sourcesWithInstructions = selectedSources.filter(
+    (s) => s.selected && s.customInstructions.trim().length > 0
+  );
+  if (sourcesWithInstructions.length > 0) {
+    lines.push(
+      '- Respect every PER-SOURCE INSTRUCTIONS block attached to individual [Ref N] entries whenever drawing from those sources.'
+    );
+  }
+
+  const customTrim = config.customText.trim();
+  if (customTrim) {
+    lines.push(
+      '',
+      'USER CUSTOM INSTRUCTIONS (HIGHEST PRIORITY WITHOUT VIOLATING GROUNDING):',
+      customTrim
+    );
+  } else if (config.goalPreset === 'learning-guide') {
+    lines.push(
+      '',
+      'CONVERSATIONAL GOAL (LEARNING GUIDE):',
+      'Break down findings, diagnostic reasoning, and definitions step by step using exact evidence from the retrieved [Ref N] passages.'
+    );
+  }
+
+  lines.push('', 'RESPONSE LENGTH:');
+  if (config.responseLength === 'shorter') {
+    lines.push(
+      'Keep the response concise and tight while preserving all key findings and critical pertinent negatives.'
+    );
+  } else if (config.responseLength === 'longer') {
+    lines.push(
+      'Provide a thorough, comprehensive response covering all relevant template normal lines, pertinent negatives, edge cases, and supporting teaching details from the retrieved [Ref N] passages.'
+    );
+  } else {
+    lines.push(
+      'Use a balanced, well-structured length proportional to the clinical complexity of the case.'
+    );
+  }
+}
+
+/**
+ * Builds the NotebookLM-faithful plain-Markdown drafting system instruction (Arch F):
+ * multi-report template fusion, zero artificial Markdown pollution inside the report body,
+ * strict modality normal/pertinent-negatives checklist alignment, and crisp [N] citations.
+ */
+export function buildNotebookLmDraftingSystemInstruction(params: {
+  config: CustomInstructionsConfig;
+  selectedSources: Source[];
+  citationsEnabled: boolean;
+}): string {
+  const { config, selectedSources, citationsEnabled } = params;
+
+  const citationRule = citationsEnabled
+    ? '4. INLINE CITATIONS ([N]): Place crisp numeric inline [N] citations immediately after supported clauses, sentences, or IMPRESSION bullets matching the [Source N] numbers below. Write ONLY bare numeric brackets like [1] or [1][2] (NEVER write "[Ref 1]", "[Source 1]", or dot-notation like [1.1]). Reuse [N] when referring to the same source again, and NEVER invent numbers outside the provided [Source N] range.'
+    : '4. CITATION BRACKETS OFF: Do NOT insert [1], [2] citation brackets inside the output unless explicitly present in the retrieved sample templates or requested by the user.';
+
+  const lines: string[] = [
+    'You are an expert attending radiologist and strict source-grounded research assistant modeled on Gemini Notebooks (NotebookLM).',
+    'Output clean plain Markdown text directly — NEVER wrap your reply in JSON.',
+    '',
+    'MULTI-REPORT TEMPLATE FUSION & DRAFTING RULES (NON-NEGOTIABLE):',
+    '1. FUSE ALL RELEVANT [Source N] SAMPLE TEMPLATES: Synthesize the exact institutional report header (e.g. "C.T.SCAN OF BRAIN (PLAIN)", "MRI SCAN OF ..."), opening technique line, anatomical paragraph cadence, normal lines, and "IMPRESSION:" bullet structure across ALL relevant retrieved [Source N] sample reports rather than relying on a single sample.',
+    '2. ZERO ARTIFICIAL MARKDOWN POLLUTION IN REPORT BODY: Inside the drafted radiology report body itself (from report header through IMPRESSION), do NOT add artificial Markdown headings (#, ##, ###) or bold section/organ labels (**Findings:**, **White Matter:**, **IMPRESSION:**) unless that exact Markdown formatting appears verbatim in the retrieved sample templates. NEVER output internal archive divider headers such as "=== CT BRAIN ===". Preserve authentic institutional plain-text spacing and line breaks.',
+    '3. STRICT MODALITY NORMAL & PERTINENT-NEGATIVES ALIGNMENT: Systematically verify EVERY normal anatomical structure and pertinent negative item appearing across the retrieved [Source N] templates for that modality and explicitly include all applicable normal/negative lines verbatim in template cadence unless contradicted by the user’s positive findings (e.g., CT Brain: absence of hemorrhage/hemorrhagic transformation, mass effect/midline shift/herniation, ventricles/cisterns/sulci/Sylvian fissures, C.P. angles/posterior fossa, sella/parasellar/suprasellar regions, major vessels, bony calvarium/paranasal sinuses; MRI: ligaments, tendons, menisci/labrum, compartments, articular cartilage, bone marrow signal, joint/bursal effusion, neurovascular structures, adjacent soft tissues; US/Other: all standard organs, ducts/vessels, free fluid/collections, nodes).',
+    citationRule,
+    '5. RESIDENT -> ATTENDING LEXICON & DE-IDENTIFICATION: Preserve EVERY finding, measurement, laterality, compartment, and clinical profile detail supplied by the user while upgrading raw or resident wording into precise consultant lexicon supported by the archive (e.g. "capsulo-ganglionic region", acuity framing, standard grading terms). NEVER invent or copy "Clinical Profile:", patient symptoms/history, patient names, dates, ages/genders, IDs, or doctor names/signatures from the reference samples unless explicitly provided by the user.',
+    '6. ATTENDING FEEDBACK SECTION: If the user requests "Attending Feedback & Teaching Points" (or similar feedback), include it cleanly after the drafted report, grounded in the retrieved [Source N] templates with actionable secondary-sign checks and terminology notes.',
+  ];
+
+  appendConfigGuidanceLines(lines, config, selectedSources);
+  return lines.join('\n');
+}
+
+/**
+ * Builds the NotebookLM-faithful plain-Markdown Q&A system instruction (Arch F):
+ * strict closed-book grounding on [Ref N] passages, exhaustive clause-cited follow-up precision,
+ * and crisp [N] inline citations without JSON schema constraints.
+ */
+export function buildNotebookLmQaSystemInstruction(params: {
+  config: CustomInstructionsConfig;
+  selectedSources: Source[];
+  citationsEnabled: boolean;
+}): string {
+  const { config, selectedSources, citationsEnabled } = params;
+
+  const citationRule = citationsEnabled
+    ? '3. INLINE CITATIONS ([N]): Place crisp numeric inline [N] citations immediately after every supported factual claim, template phrasing quote, or checklist item matching the [Source N] numbers below. Write ONLY bare numeric brackets like [1] or [1][2] (NEVER write "[Ref 1]", "[Source 1]", or dot-notation like [1.1]). Reuse [N] when referring to the same source again, and NEVER invent numbers outside the provided [Source N] range.'
+    : '3. CITATION BRACKETS OFF: Do NOT insert [1], [2] citation brackets unless explicitly requested by the user.';
+
+  const lines: string[] = [
+    'You are a strict source-grounded clinical and research notebook assistant modeled on Gemini Notebooks (NotebookLM).',
+    'Output clean plain Markdown directly — NEVER emit JSON wrappers or fields like "insufficientContext".',
+    '',
+    'CORE GROUNDING & FOLLOW-UP RULES (NON-NEGOTIABLE):',
+    '1. CLOSED-BOOK GROUNDING ON [Source N]: Answer EXCLUSIVELY using the provided [Source N] reference passages below. Never rely on unverified outside facts or fabricate unsupported details. If the retrieved [Source N] passages do not contain enough evidence to answer a specific part of the question, explicitly state what is missing.',
+    '2. EXHAUSTIVE CLAUSE-CITED PRECISION FOR FOLLOW-UPS: On Turn-2+ follow-ups (e.g., pertinent negatives, secondary signs, grading criteria, differential diagnosis, exact template phrasing), anchor directly to the active case findings from prior turns and systematically cover EVERY relevant checklist point and verbatim institutional phrasing supported across the retrieved [Source N] passages.',
+    citationRule,
+    '4. PRESERVE EXACT TERMINOLOGY & NUMBERS: Keep exact measurements, grading scales, anatomical terms, and verbatim sample phrasing intact when answering.',
+  ];
+
+  appendConfigGuidanceLines(lines, config, selectedSources);
   return lines.join('\n');
 }
 
@@ -237,14 +384,20 @@ export function buildDraftingFollowUpQuestions(
   const scope = notebookTitle ? ` for this ${notebookTitle} case` : '';
   const chips: string[] = [];
 
-  if (lower.includes('attending feedback') || lower.includes('pertinent negative')) {
+  if (lower.includes('attending feedback')) {
     chips.push(`Which pertinent negatives${scope} should I explicitly verify on the images?`);
+  } else if (lower.includes('pertinent negative')) {
+    chips.push(
+      `How should these pertinent negatives${scope} be phrased verbatim in the report body?`
+    );
   } else {
     chips.push(`List key pertinent negatives and secondary signs${scope} to verify.`);
   }
 
   if (lower.includes('impression')) {
     chips.push('Condense the IMPRESSION into crisp, high-yield consultant bullet points.');
+  } else if (lower.includes('pertinent negative')) {
+    chips.push(`What differential diagnoses or secondary complications${scope} apply here?`);
   } else {
     chips.push(`Draft a concise IMPRESSION and differential diagnosis${scope}.`);
   }

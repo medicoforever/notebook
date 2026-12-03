@@ -4,7 +4,10 @@ import {
   buildContextualArchiveRetrievalQuery,
   buildDraftingFollowUpQuestions,
   buildGroundedSystemInstruction,
+  buildIndexedSourceContextBlock,
   buildMultiTurnConversationContents,
+  buildNotebookLmDraftingSystemInstruction,
+  buildNotebookLmQaSystemInstruction,
   buildSourceContextBlock,
   parseInlineCitations,
   validateCustomInstructions,
@@ -142,4 +145,85 @@ test('buildDraftingFollowUpQuestions generates up to 3 concise follow-up chips',
   );
   assert.equal(chips.length, 3);
   assert.ok(chips[0].includes('MRI Knee Joint'));
+});
+
+test('buildIndexedSourceContextBlock numbers [Ref N] sequentially across selected passages and attaches source instructions once', () => {
+  const multiPassageSources: Source[] = [
+    {
+      ...sampleSources[0],
+      passages: [
+        { id: 'P1', index: 1, text: 'First passage text.' },
+        { id: 'P2', index: 2, text: 'Second passage text.' },
+      ],
+    },
+    sampleSources[1], // unselected
+    {
+      id: 'src-3',
+      title: 'Beta Template',
+      type: 'text',
+      content: 'Third passage text.',
+      passages: [{ id: 'P1', index: 1, text: 'Third passage text.' }],
+      customInstructions: '',
+      selected: true,
+      wordCount: 3,
+      addedAt: '2026-11-28T00:00:00.000Z',
+    },
+  ];
+
+  const { contextBlock, refEntries } = buildIndexedSourceContextBlock(multiPassageSources);
+  assert.equal(refEntries.length, 3);
+  assert.deepEqual(
+    refEntries.map((r) => [r.refIndex, r.source.id, r.passage.id]),
+    [
+      [1, 'src-1', 'P1'],
+      [2, 'src-1', 'P2'],
+      [3, 'src-3', 'P1'],
+    ]
+  );
+
+  assert.ok(contextBlock.includes('[Source 1] TITLE: Alpha Spec | PASSAGE: P1'));
+  assert.ok(contextBlock.includes('[Source 2] TITLE: Alpha Spec | PASSAGE: P2'));
+  assert.ok(contextBlock.includes('[Source 3] TITLE: Beta Template | PASSAGE: P1'));
+  assert.equal(contextBlock.includes('Excluded Draft'), false);
+  // Per-source instruction attached only once on first ref of src-1
+  assert.equal(contextBlock.split('PER-SOURCE INSTRUCTIONS').length - 1, 1);
+});
+
+test('buildNotebookLmDraftingSystemInstruction enforces Arch F multi-template fusion, clean report body, and citation toggle', () => {
+  const withCitations = buildNotebookLmDraftingSystemInstruction({
+    config: { goalPreset: 'default', customText: '', responseLength: 'longer' },
+    selectedSources: sampleSources,
+    citationsEnabled: true,
+  });
+
+  assert.ok(withCitations.includes('NEVER wrap your reply in JSON'));
+  assert.ok(withCitations.includes('ZERO ARTIFICIAL MARKDOWN POLLUTION'));
+  assert.ok(withCitations.includes('STRICT MODALITY NORMAL & PERTINENT-NEGATIVES ALIGNMENT'));
+  assert.ok(withCitations.includes('[Source N]'));
+  assert.ok(withCitations.includes('dot-notation like [1.1]'));
+  assert.ok(withCitations.includes('Attending Feedback & Teaching Points'));
+  assert.ok(withCitations.includes('PER-SOURCE INSTRUCTIONS'));
+
+  const withoutCitations = buildNotebookLmDraftingSystemInstruction({
+    config: { goalPreset: 'custom', customText: 'Use UK spelling.', responseLength: 'shorter' },
+    selectedSources: sampleSources,
+    citationsEnabled: false,
+  });
+  assert.ok(withoutCitations.includes('CITATION BRACKETS OFF'));
+  assert.ok(withoutCitations.includes('Use UK spelling.'));
+  assert.ok(withoutCitations.includes('concise and tight'));
+});
+
+test('buildNotebookLmQaSystemInstruction uses plain Markdown grounding without JSON schema instructions', () => {
+  const qaPrompt = buildNotebookLmQaSystemInstruction({
+    config: { goalPreset: 'learning-guide', customText: '', responseLength: 'longer' },
+    selectedSources: sampleSources,
+    citationsEnabled: true,
+  });
+
+  assert.ok(qaPrompt.includes('NEVER emit JSON wrappers'));
+  assert.ok(qaPrompt.includes('CLOSED-BOOK GROUNDING ON [Source N]'));
+  assert.ok(qaPrompt.includes('EXHAUSTIVE CLAUSE-CITED PRECISION FOR FOLLOW-UPS'));
+  assert.ok(qaPrompt.includes('LEARNING GUIDE'));
+  assert.ok(qaPrompt.includes('INLINE CITATIONS ([N])'));
 });

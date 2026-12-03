@@ -5,12 +5,20 @@ import {
   cosineSimilarity,
   decomposeClinicalFindings,
   extractRetrievalQuery,
+  LONG_CONTEXT_CHAR_BUDGET,
   resolveAdaptiveRetrievalParams,
+  resolveMarkdownCitationsFromRefs,
   selectGroundedPassages,
   tokenizeForSearch,
   verifyAndAlignCitations,
+  type SourceRefEntry,
 } from './hybridRag';
-import { DEFAULT_RETRIEVAL_TUNING } from '../services/geminiKeyManager';
+import {
+  DEFAULT_AGENTIC_RETRIEVAL,
+  DEFAULT_RETRIEVAL_TUNING,
+  RETRIEVAL_SPECTRUM_PRESETS,
+} from '../services/geminiKeyManager';
+import { findQuoteRange } from './sourceChunking';
 import { selectArchiveStoresForQuery } from '../data/archiveStores';
 import { buildCombinedArchivePlan, BUILTIN_NOTEBOOK_CATALOG } from '../data/notebookCatalog';
 import type { Source } from '../types/notebook';
@@ -228,4 +236,112 @@ test('buildCombinedArchivePlan merges multi-notebook selections and compacts >12
   assert.equal(fullPlan.combinedNotebooks.length, BUILTIN_NOTEBOOK_CATALOG.length);
   assert.ok(fullPlan.requests.length <= 9);
   assert.ok(fullPlan.requests.some((r) => r.metadataFilter.includes(' OR ')));
+});
+
+test('Arch F retrieval budgets and adaptive tiers match expected thresholds with Agentic default OFF', () => {
+  assert.equal(DEFAULT_AGENTIC_RETRIEVAL.enabled, false);
+  assert.equal(LONG_CONTEXT_CHAR_BUDGET, 95_000);
+  assert.equal(DEFAULT_RETRIEVAL_TUNING.charBudget, 90_000);
+  assert.equal(DEFAULT_RETRIEVAL_TUNING.fileSearchTopK, 40);
+  assert.equal(DEFAULT_RETRIEVAL_TUNING.longContextBypassChars, 95_000);
+
+  assert.equal(RETRIEVAL_SPECTRUM_PRESETS.auto.charBudget, 90_000);
+  assert.equal(RETRIEVAL_SPECTRUM_PRESETS.auto.fileSearchTopK, 40);
+  assert.equal(RETRIEVAL_SPECTRUM_PRESETS.focused.charBudget, 35_000);
+  assert.equal(RETRIEVAL_SPECTRUM_PRESETS.focused.fileSearchTopK, 20);
+  assert.equal(RETRIEVAL_SPECTRUM_PRESETS.balanced.charBudget, 65_000);
+  assert.equal(RETRIEVAL_SPECTRUM_PRESETS.balanced.fileSearchTopK, 30);
+  assert.equal(RETRIEVAL_SPECTRUM_PRESETS.exhaustive.charBudget, 105_000);
+  assert.equal(RETRIEVAL_SPECTRUM_PRESETS.exhaustive.fileSearchTopK, 45);
+
+  const simple = resolveAdaptiveRetrievalParams({
+    query: '{CT brain left capsuloganglionic infarct}',
+    draftingMode: true,
+    config: DEFAULT_RETRIEVAL_TUNING,
+  });
+  assert.equal(simple.charBudget, 55_000);
+  assert.equal(simple.fileSearchTopK, 28);
+
+  const mediumLines = Array.from(
+    { length: 4 },
+    (_, i) => `Finding ${i + 1}: focal hypodensity in region ${i + 1} without shift.`
+  ).join('\n');
+  const medium = resolveAdaptiveRetrievalParams({
+    query: `{${mediumLines}}`,
+    draftingMode: true,
+    config: DEFAULT_RETRIEVAL_TUNING,
+  });
+  assert.equal(medium.charBudget, 85_000);
+  assert.equal(medium.fileSearchTopK, 36);
+
+  const complexLines = Array.from(
+    { length: 10 },
+    (_, i) => `Finding ${i + 1}: high-grade tear measuring ${i + 2}.4 mm at PD fs sequence.`
+  ).join('\n');
+  const complex = resolveAdaptiveRetrievalParams({
+    query: `{${complexLines}}`,
+    draftingMode: true,
+    config: DEFAULT_RETRIEVAL_TUNING,
+  });
+  assert.equal(complex.charBudget, 95_000);
+  assert.equal(complex.fileSearchTopK, 40);
+});
+
+test('resolveMarkdownCitationsFromRefs strips dot-notation, drops out-of-range, remaps sequentially, and aligns verbatim quotes', () => {
+  const srcA = makeSource('src-a', 'CT Brain Template A', [
+    'C.T.SCAN OF BRAIN (PLAIN)\nSerial axial sections of the brain were studied from the base to the vertex.\nBony calvarium and visualised paranasal sinuses appear normal.',
+    'An ill-defined hypodensity measuring 3.5 cm is noted in the left capsulo-ganglionic region and left corona radiata - likely acute to early subacute infarct.',
+  ]);
+  const srcB = makeSource('src-b', 'CT Brain Template B', [
+    'No evidence of hemorrhagic transformation or acute intraparenchymal hemorrhage is noted in the parenchyma.\nThere is no midline shift or ventricular effacement seen.',
+  ]);
+
+  const refEntries: SourceRefEntry[] = [
+    { refIndex: 1, source: srcA, passage: srcA.passages[0] },
+    { refIndex: 2, source: srcA, passage: srcA.passages[1] },
+    { refIndex: 3, source: srcB, passage: srcB.passages[0] },
+  ];
+
+  const rawAnswer = [
+    'Ill-defined hypodensity measuring 3.5 cm is noted in the left capsulo-ganglionic region [3, 1.12][99].',
+    'No evidence of hemorrhagic transformation is noted [1.13, 1.20] and no midline shift seen [3][1].',
+    'Repeat mention of capsulo-ganglionic infarct [3] and bogus [0].',
+  ].join('\n');
+
+  const resolved = resolveMarkdownCitationsFromRefs(rawAnswer, refEntries);
+
+  // Prose decimal "3.5 cm" preserved, bracketed floats [1.12] / [1.13, 1.20] and bogus [99] / [0] stripped
+  assert.ok(resolved.answer.includes('3.5 cm'));
+  assert.equal(resolved.answer.includes('[1.12]'), false);
+  assert.equal(resolved.answer.includes('[1.13'), false);
+  assert.equal(resolved.answer.includes('[99]'), false);
+  assert.equal(resolved.answer.includes('[0]'), false);
+
+  // Ref 3 appeared first -> [1]; Ref 1 appeared second -> [2]; reuse [1] on repeat ref 3
+  assert.ok(resolved.answer.includes('left capsulo-ganglionic region [1].'));
+  assert.ok(resolved.answer.includes('no midline shift seen [1][2].'));
+  assert.ok(resolved.answer.includes('capsulo-ganglionic infarct [1] and bogus.'));
+
+  assert.equal(resolved.citations.length, 2);
+  assert.equal(resolved.citations[0].index, 1);
+  assert.equal(resolved.citations[0].sourceId, 'src-b');
+  assert.equal(resolved.citations[0].passageId, 'P1');
+  assert.ok(resolved.citations[0].exactQuote.length >= 60);
+  assert.ok(resolved.citations[0].exactQuote.length <= 240);
+  assert.ok(findQuoteRange(srcB.passages[0].text, resolved.citations[0].exactQuote) !== null);
+
+  assert.equal(resolved.citations[1].index, 2);
+  assert.equal(resolved.citations[1].sourceId, 'src-a');
+  assert.equal(resolved.citations[1].passageId, 'P1');
+  assert.ok(findQuoteRange(srcA.passages[0].text, resolved.citations[1].exactQuote) !== null);
+
+  const prefixed = resolveMarkdownCitationsFromRefs(
+    'Left infarct [Ref 3, Source 1] and sinus normal [Source 2].',
+    refEntries
+  );
+  assert.equal(prefixed.answer, 'Left infarct [1][2] and sinus normal [3].');
+  assert.equal(prefixed.citations.length, 3);
+  assert.equal(prefixed.citations[0].sourceId, 'src-b');
+  assert.equal(prefixed.citations[1].sourceId, 'src-a');
+  assert.equal(prefixed.citations[2].passageId, 'P2');
 });

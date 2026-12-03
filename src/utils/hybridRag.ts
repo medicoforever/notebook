@@ -16,7 +16,7 @@ import { findQuoteRange } from './sourceChunking';
  * - Above LONG_CONTEXT_CHAR_BUDGET, run Hybrid RAG (Gemini embeddings + lexical BM25-style scoring +
  *   Reciprocal Rank Fusion + neighbor passage expansion) to retrieve the exact relevant passages.
  */
-export const LONG_CONTEXT_CHAR_BUDGET = 60_000;
+export const LONG_CONTEXT_CHAR_BUDGET = 95_000;
 
 const STOP_WORDS = new Set([
   'the',
@@ -255,26 +255,26 @@ export function resolveAdaptiveRetrievalParams(params: {
     maxCandidates = hasExactClinicalTokens ? 50 : 75;
     maxSubQueries = 6;
     perFindingLexicalCap = 16;
-    charBudget = draftingMode ? 18_000 : 28_000;
+    charBudget = 55_000;
     neighborWindow = 2;
     rrfBalance = hasExactClinicalTokens ? 'balanced' : 'semantic-heavy';
-    fileSearchTopK = 12;
+    fileSearchTopK = 28;
   } else if (subQueryCount <= 8 && distilled.length < 900) {
     maxCandidates = 80;
     maxSubQueries = 14;
     perFindingLexicalCap = 10;
-    charBudget = draftingMode ? 30_000 : 45_000;
+    charBudget = 85_000;
     neighborWindow = 1;
     rrfBalance = hasExactClinicalTokens ? 'keyword-heavy' : 'balanced';
-    fileSearchTopK = 18;
+    fileSearchTopK = 36;
   } else {
     maxCandidates = Math.max(100, Math.min(160, subQueryCount * 10));
     maxSubQueries = 24;
     perFindingLexicalCap = 12;
-    charBudget = draftingMode ? 48_000 : 58_000;
+    charBudget = 95_000;
     neighborWindow = 1;
     rrfBalance = hasExactClinicalTokens ? 'keyword-heavy' : 'balanced';
-    fileSearchTopK = 28;
+    fileSearchTopK = 40;
   }
 
   const weights = rrfWeightsForMode(rrfBalance);
@@ -902,4 +902,283 @@ export function verifyAndAlignCitations(
   }
 
   return verified;
+}
+
+export interface SourceRefEntry {
+  refIndex: number; // 1-based [Ref N] index in packed context
+  source: Source;
+  passage: SourcePassage;
+}
+
+interface PassageCandidateSpan {
+  text: string;
+  start: number;
+  end: number;
+}
+
+function collectPassageCandidateSpans(passageText: string): PassageCandidateSpan[] {
+  const spans: PassageCandidateSpan[] = [];
+  const lineRegex = /[^\n]+/g;
+  let lineMatch: RegExpExecArray | null;
+
+  while ((lineMatch = lineRegex.exec(passageText)) !== null) {
+    const lineRaw = lineMatch[0];
+    const lineStart = lineMatch.index;
+    const sentenceRegex = /[^.!?]+(?:[.!?]+["')]*|$)/g;
+    let sentMatch: RegExpExecArray | null;
+
+    while ((sentMatch = sentenceRegex.exec(lineRaw)) !== null) {
+      const rawSent = sentMatch[0];
+      const leadTrim = rawSent.length - rawSent.trimStart().length;
+      const trimmed = rawSent.trim();
+      if (!trimmed) continue;
+
+      const absStart = lineStart + sentMatch.index + leadTrim;
+      const absEnd = absStart + trimmed.length;
+      spans.push({ text: trimmed, start: absStart, end: absEnd });
+
+      if (trimmed.length > 240) {
+        for (let offset = 0; offset < trimmed.length; offset += 120) {
+          const winEnd = Math.min(trimmed.length, offset + 180);
+          const winText = trimmed.slice(offset, winEnd).trim();
+          if (winText.length >= 24) {
+            spans.push({
+              text: winText,
+              start: absStart + offset,
+              end: absStart + offset + winText.length,
+            });
+          }
+          if (winEnd >= trimmed.length) break;
+        }
+      }
+    }
+  }
+
+  if (spans.length === 0 && passageText.trim()) {
+    const trimmed = passageText.trim();
+    const start = passageText.indexOf(trimmed);
+    for (let offset = 0; offset < trimmed.length; offset += 120) {
+      const winEnd = Math.min(trimmed.length, offset + 180);
+      const winText = trimmed.slice(offset, winEnd).trim();
+      if (winText) {
+        spans.push({
+          text: winText,
+          start: start + offset,
+          end: start + offset + winText.length,
+        });
+      }
+      if (winEnd >= trimmed.length) break;
+    }
+  }
+
+  return spans;
+}
+
+function clampVerbatimSnippet(
+  passageText: string,
+  span: PassageCandidateSpan,
+  clauseTokens: Set<string>
+): string {
+  const trimmedFull = passageText.trim();
+  if (!trimmedFull) return '';
+  if (trimmedFull.length <= 240 && span.text.length >= 60) {
+    return span.text;
+  }
+
+  // If the winning span is longer than 240 chars, select the densest ~200-char sub-window inside it.
+  if (span.text.length > 240) {
+    let bestSub = span.text.slice(0, 220);
+    let bestHits = -1;
+    for (let i = 0; i < span.text.length; i += 60) {
+      const slice = span.text.slice(i, Math.min(span.text.length, i + 220)).trim();
+      if (slice.length < 60) continue;
+      const toks = tokenizeForSearch(slice);
+      let hits = 0;
+      for (const t of toks) {
+        if (clauseTokens.has(t)) hits++;
+      }
+      if (hits > bestHits) {
+        bestHits = hits;
+        bestSub = slice;
+      }
+      if (i + 220 >= span.text.length) break;
+    }
+    const lastSpace = bestSub.lastIndexOf(' ');
+    return (bestSub.length > 235 && lastSpace > 140 ? bestSub.slice(0, lastSpace) : bestSub).trim();
+  }
+
+  // If the winning span is shorter than 60 chars, expand along passageText to 60-240 chars verbatim.
+  if (span.text.length < 60 && trimmedFull.length > span.text.length) {
+    let start = span.start;
+    let end = Math.min(passageText.length, span.start + 200);
+    if (end - start < 60 && start > 0) {
+      start = Math.max(0, end - 200);
+    }
+    let slice = passageText.slice(start, end).trim();
+    if (slice.length > 240) {
+      slice = slice.slice(0, 240);
+      const lastSpace = slice.lastIndexOf(' ');
+      if (lastSpace > 140) slice = slice.slice(0, lastSpace);
+      slice = slice.trim();
+    }
+    if (slice.length >= span.text.length) {
+      return slice;
+    }
+  }
+
+  return span.text;
+}
+
+function extractPrecedingClause(text: string, markerIndex: number): string {
+  const windowStart = Math.max(0, markerIndex - 280);
+  const rawWindow = text
+    .slice(windowStart, markerIndex)
+    .replace(/\[\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?)*\]/g, ' ')
+    .trim();
+  if (!rawWindow) return '';
+
+  const boundaryParts = rawWindow.split(/(?:\n+|(?<=[.!?;])\s+)/).filter((p) => p.trim().length > 0);
+  const tail = boundaryParts[boundaryParts.length - 1]?.trim() ?? '';
+  if (tail.length >= 16) {
+    return tail;
+  }
+  return rawWindow.slice(-180).trim();
+}
+
+function extractBestQuoteForClause(clause: string, passageText: string): string {
+  const trimmedFull = passageText.trim();
+  if (!trimmedFull) return '';
+
+  const fallbackQuote = () => {
+    const raw = trimmedFull.slice(0, 200).trim();
+    return raw;
+  };
+
+  const clauseTokens = new Set(tokenizeForSearch(clause));
+  if (clauseTokens.size === 0) {
+    return fallbackQuote();
+  }
+
+  const candidates = collectPassageCandidateSpans(passageText);
+  if (candidates.length === 0) {
+    return fallbackQuote();
+  }
+
+  let bestSpan: PassageCandidateSpan | null = null;
+  let bestScore = 0;
+
+  for (const cand of candidates) {
+    const candTokens = new Set(tokenizeForSearch(cand.text));
+    if (candTokens.size === 0) continue;
+    let overlap = 0;
+    for (const tok of clauseTokens) {
+      if (candTokens.has(tok)) {
+        overlap += 1;
+      }
+    }
+    if (overlap > bestScore) {
+      bestScore = overlap;
+      bestSpan = cand;
+    }
+  }
+
+  if (!bestSpan || bestScore === 0) {
+    return fallbackQuote();
+  }
+
+  const snippet = clampVerbatimSnippet(passageText, bestSpan, clauseTokens);
+  return snippet || fallbackQuote();
+}
+
+/**
+ * Deterministically resolves plain-Markdown [N] inline citations against indexed [Ref N]
+ * packed source entries:
+ * 1. Strips accidental bracketed float markers like [1.2] or [1.13, 1.20] while preserving prose decimals (e.g. "3.5 cm").
+ * 2. Validates [N] / [N, M] against 1..refEntries.length and strips out-of-range markers cleanly.
+ * 3. Remaps cited refIndices sequentially (1, 2, 3...) in order of first appearance, reusing indices on repeat citations.
+ * 4. Selects the highest token-overlap verbatim quote (60-240 chars) from each cited passage for the local clause.
+ */
+export function resolveMarkdownCitationsFromRefs(
+  rawAnswer: string,
+  refEntries: SourceRefEntry[]
+): { answer: string; citations: Citation[] } {
+  const entryByRefIndex = new Map<number, SourceRefEntry>();
+  for (const entry of refEntries) {
+    entryByRefIndex.set(entry.refIndex, entry);
+  }
+
+  const displayIndexByRef = new Map<number, number>();
+  const citations: Citation[] = [];
+  let nextDisplayIndex = 1;
+
+  // Match integer, prefixed [Ref 1]/[Source 1], or accidental float brackets [1.2]
+  // while never touching unbracketed prose decimals such as "3.5 cm".
+  const citationRegex =
+    /\[((?:(?:Ref|Source)\s*)?\d+(?:\.\d+)?(?:\s*,\s*(?:(?:Ref|Source)\s*)?\d+(?:\.\d+)?)*)\]/gi;
+  let output = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = citationRegex.exec(rawAnswer)) !== null) {
+    const rawTokens = match[1]
+      .split(',')
+      .map((part) => part.trim().replace(/^(?:Ref|Source)\s*/i, '').trim());
+    const validRefs: number[] = [];
+
+    for (const tok of rawTokens) {
+      if (!/^\d+$/.test(tok)) continue; // Drop float markers like 1.12 cleanly
+      const num = Number.parseInt(tok, 10);
+      if (num >= 1 && num <= refEntries.length && entryByRefIndex.has(num)) {
+        validRefs.push(num);
+      }
+    }
+
+    const prefix = rawAnswer.slice(lastIndex, match.index);
+    if (validRefs.length === 0) {
+      const nextChar = rawAnswer[citationRegex.lastIndex] ?? '';
+      const shouldTrimSpace = !nextChar || /[\s.,;:!?)]/.test(nextChar);
+      output += shouldTrimSpace ? prefix.replace(/[ \t]+$/, '') : prefix;
+      lastIndex = citationRegex.lastIndex;
+      continue;
+    }
+
+    output += prefix;
+    const seenInBracket = new Set<number>();
+    const displayTokens: string[] = [];
+
+    for (const refNum of validRefs) {
+      let displayIdx = displayIndexByRef.get(refNum);
+      if (displayIdx === undefined) {
+        displayIdx = nextDisplayIndex++;
+        displayIndexByRef.set(refNum, displayIdx);
+        const entry = entryByRefIndex.get(refNum)!;
+        const clause = extractPrecedingClause(rawAnswer, match.index);
+        const exactQuote = extractBestQuoteForClause(clause, entry.passage.text);
+        citations.push({
+          index: displayIdx,
+          sourceId: entry.source.id,
+          sourceTitle: entry.source.title,
+          passageId: entry.passage.id,
+          exactQuote,
+        });
+      }
+      if (!seenInBracket.has(displayIdx)) {
+        seenInBracket.add(displayIdx);
+        displayTokens.push(`[${displayIdx}]`);
+      }
+    }
+
+    output += displayTokens.join('');
+    lastIndex = citationRegex.lastIndex;
+  }
+
+  if (lastIndex < rawAnswer.length) {
+    output += rawAnswer.slice(lastIndex);
+  }
+
+  citations.sort((a, b) => a.index - b.index);
+  return {
+    answer: output.trim(),
+    citations,
+  };
 }

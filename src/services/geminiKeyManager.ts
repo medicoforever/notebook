@@ -179,14 +179,14 @@ export const RETRIEVAL_SPECTRUM_PRESETS: Record<
     whenToUse:
       'Best default for mixed notebooks: keeps 1–2 finding queries fast while automatically widening search for 10+ finding MRI/CT reports.',
     outputImpact:
-      'Inspects decomposed clinical findings and exact codes/measurements, expanding candidate pool, character budget, and File Search topK on complex prompts.',
+      'Inspects decomposed clinical findings and exact codes/measurements, scaling candidate pool, 55k–95k character budget, and File Search topK (28–40) on complex prompts.',
     maxCandidates: 80,
     maxSubQueries: 20,
     perFindingLexicalCap: 12,
-    charBudget: 32_000,
+    charBudget: 90_000,
     neighborWindow: 1,
     rrfBalance: 'balanced',
-    fileSearchTopK: 20,
+    fileSearchTopK: 40,
   },
   focused: {
     label: 'Focused · Simple',
@@ -194,14 +194,14 @@ export const RETRIEVAL_SPECTRUM_PRESETS: Record<
     whenToUse:
       'Short single-pathology lookups or simple Q&A where pulling too many unrelated templates would distract the model.',
     outputImpact:
-      'Shortlists fewer candidates (45) for lower latency, pulls broader ±2 neighbors around top matches, and favors semantic phrasing for rough resident descriptions.',
+      'Shortlists fewer candidates (45) for lower latency, pulls broader ±2 neighbors around top matches (35k char cap, topK 20), and favors semantic phrasing for rough resident descriptions.',
     maxCandidates: 45,
     maxSubQueries: 6,
     perFindingLexicalCap: 15,
-    charBudget: 16_000,
+    charBudget: 35_000,
     neighborWindow: 2,
     rrfBalance: 'semantic-heavy',
-    fileSearchTopK: 10,
+    fileSearchTopK: 20,
   },
   balanced: {
     label: 'Balanced',
@@ -209,14 +209,14 @@ export const RETRIEVAL_SPECTRUM_PRESETS: Record<
     whenToUse:
       'Moderate multi-part reports or general multi-document questions needing equal weight between meaning and exact medical terms.',
     outputImpact:
-      'Sends 75 shortlisted passages to gemini-embedding-2 across up to 14 finding lines with ±1 surrounding context chunks (28k char cap).',
+      'Sends 75 shortlisted passages to gemini-embedding-2 across up to 14 finding lines with ±1 surrounding context chunks (65k char cap, topK 30).',
     maxCandidates: 75,
     maxSubQueries: 14,
     perFindingLexicalCap: 10,
-    charBudget: 28_000,
+    charBudget: 65_000,
     neighborWindow: 1,
     rrfBalance: 'balanced',
-    fileSearchTopK: 16,
+    fileSearchTopK: 30,
   },
   exhaustive: {
     label: 'Exhaustive · Complex',
@@ -224,14 +224,14 @@ export const RETRIEVAL_SPECTRUM_PRESETS: Record<
     whenToUse:
       'Dense multi-pathology reports (e.g., shoulder MRI + labrum + clinical history + AC joint measurements) or large multi-source notebooks.',
     outputImpact:
-      'Widens Stage-1 shortlist to 150 candidates across up to 24 findings, prioritizes exact medical acronyms/measurements, and allocates 50k chars so rare findings are never starved.',
+      'Widens Stage-1 shortlist to 150 candidates across up to 24 findings, prioritizes exact medical acronyms/measurements, and allocates 105k chars (topK 45) so rare findings are never starved.',
     maxCandidates: 150,
     maxSubQueries: 24,
     perFindingLexicalCap: 12,
-    charBudget: 50_000,
+    charBudget: 105_000,
     neighborWindow: 1,
     rrfBalance: 'keyword-heavy',
-    fileSearchTopK: 28,
+    fileSearchTopK: 45,
   },
 };
 
@@ -240,11 +240,11 @@ export const DEFAULT_RETRIEVAL_TUNING: RetrievalTuningConfig = {
   maxCandidates: 80,
   maxSubQueries: 20,
   perFindingLexicalCap: 12,
-  charBudget: 32_000,
+  charBudget: 90_000,
   neighborWindow: 1,
   rrfBalance: 'balanced',
-  fileSearchTopK: 20,
-  longContextBypassChars: 60_000,
+  fileSearchTopK: 40,
+  longContextBypassChars: 95_000,
   passageChunkSize: 900,
 };
 
@@ -492,7 +492,7 @@ export function saveFileSearchCitationsEnabled(enabled: boolean): void {
 }
 
 export function getStyleModeCitationsEnabled(): boolean {
-  return getBoolSetting(STORAGE_KEYS.STYLE_MODE_CITATIONS, false);
+  return getBoolSetting(STORAGE_KEYS.STYLE_MODE_CITATIONS, true);
 }
 
 export function saveStyleModeCitationsEnabled(enabled: boolean): void {
@@ -562,14 +562,14 @@ export function getRetrievalTuningConfig(): RetrievalTuningConfig {
         20,
         DEFAULT_RETRIEVAL_TUNING.perFindingLexicalCap
       ),
-      charBudget: clampInt(parsed.charBudget, 12_000, 60_000, DEFAULT_RETRIEVAL_TUNING.charBudget),
+      charBudget: clampInt(parsed.charBudget, 12_000, 120_000, DEFAULT_RETRIEVAL_TUNING.charBudget),
       neighborWindow,
       rrfBalance,
       fileSearchTopK: clampInt(parsed.fileSearchTopK, 8, 50, DEFAULT_RETRIEVAL_TUNING.fileSearchTopK),
       longContextBypassChars: clampInt(
         parsed.longContextBypassChars,
-        30_000,
-        150_000,
+        20_000,
+        120_000,
         DEFAULT_RETRIEVAL_TUNING.longContextBypassChars
       ),
       passageChunkSize,

@@ -16,6 +16,13 @@ const RETRIEVER_MODELS = [
   'gemini-3.5-flash-lite',
 ];
 
+const DEEP_RETRIEVER_MODELS = [
+  'gemini-robotics-er-2-preview',
+  'gemini-2.5-flash',
+  'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
+];
+
 function isOriginAllowed(origin, env) {
   if (!origin) return false;
   if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
@@ -180,7 +187,9 @@ async function handleArchiveRetrieve(request, env, headers) {
         };
       }
 
-      const topK = Math.max(4, Math.min(50, Number(item.topK) || 16));
+      const topK = Math.max(4, Math.min(50, Number(item.topK) || 40));
+      const preferDeepRetriever = item.preferDeepRetriever === true;
+      const candidateModels = preferDeepRetriever ? DEEP_RETRIEVER_MODELS : RETRIEVER_MODELS;
       const fsTool = {
         fileSearchStoreNames: [item.storeName],
         topK,
@@ -195,11 +204,13 @@ async function handleArchiveRetrieve(request, env, headers) {
 
       let fallbackSummaryResult = null;
 
-      for (const rModel of RETRIEVER_MODELS) {
+      for (const rModel of candidateModels) {
         try {
           const thinkingConfig = rModel.startsWith('gemini-2.5')
             ? { thinkingBudget: 0, includeThoughts: false }
-            : { thinkingLevel: 'MINIMAL', includeThoughts: false };
+            : preferDeepRetriever && rModel === 'gemini-robotics-er-2-preview'
+              ? { thinkingLevel: 'LOW', includeThoughts: false }
+              : { thinkingLevel: 'MINIMAL', includeThoughts: false };
           const modelCfg = {
             ...basePayload,
             generationConfig: { thinkingConfig },
