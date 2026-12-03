@@ -12,7 +12,6 @@ import {
   getRetrievalTuningConfig,
   getStreamingEnabled,
   getStyleModeCitationsEnabled,
-  getVisualPdfEnabled,
   RetrievalEngineOption,
   RetrievalTuningConfig,
   saveAgenticRetrievalConfig,
@@ -22,7 +21,6 @@ import {
   saveRetrievalTuningConfig,
   saveStreamingEnabled,
   saveStyleModeCitationsEnabled,
-  saveVisualPdfEnabled,
 } from '../services/geminiKeyManager';
 
 interface ConfigureChatModalProps {
@@ -42,7 +40,6 @@ export function ConfigureChatModal({ isOpen, onClose }: ConfigureChatModalProps)
   const [styleModeCitations, setStyleModeCitations] = useState<boolean>(
     getStyleModeCitationsEnabled()
   );
-  const [visualPdfEnabled, setVisualPdfEnabled] = useState<boolean>(getVisualPdfEnabled());
   const [retrievalTuning, setRetrievalTuning] = useState<RetrievalTuningConfig>(
     getRetrievalTuningConfig()
   );
@@ -57,7 +54,6 @@ export function ConfigureChatModal({ isOpen, onClose }: ConfigureChatModalProps)
     setStreamingEnabled(getStreamingEnabled());
     setFileSearchCitations(getFileSearchCitationsEnabled());
     setStyleModeCitations(getStyleModeCitationsEnabled());
-    setVisualPdfEnabled(getVisualPdfEnabled());
     setRetrievalTuning(getRetrievalTuningConfig());
     setAgenticCfg(getAgenticRetrievalConfig());
 
@@ -389,20 +385,6 @@ export function ConfigureChatModal({ isOpen, onClose }: ConfigureChatModalProps)
                     className="rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8]"
                   />
                   <span>Include inline [1], [2] citations in Style / Drafting Mode</span>
-                </label>
-
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={visualPdfEnabled}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setVisualPdfEnabled(next);
-                      saveVisualPdfEnabled(next);
-                    }}
-                    className="rounded border-slate-300 text-[#1A73E8] focus:ring-[#1A73E8]"
-                  />
-                  <span>Visual PDF page viewer preference</span>
                 </label>
               </div>
             </div>

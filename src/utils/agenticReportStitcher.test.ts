@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildVirtualSourcesFromArchiveChunks,
   extractContinuationAnchors,
   splitArchiveChunksIntoReportSegments,
   stitchReportSegments,
@@ -59,4 +60,48 @@ test('extractContinuationAnchors and stitchReportSegments reconstruct complete c
     stitched[0].fullText.match(/Normal calcaneofibular and deltoid ligaments/g)?.length,
     1
   );
+});
+
+test('buildVirtualSourcesFromArchiveChunks splits packed chunks into per-report Sources even without Agentic RAG', () => {
+  const chunk1 = [
+    '=== KNEE (R) MRI ===',
+    'Complete tear of anterior cruciate ligament with pivot-shift marrow edema.',
+    'IMPRESSION:',
+    '- Complete ACL tear.',
+    '',
+    '=== KNEE (L) MRI ===',
+    'Bucket-handle tear of medial meniscus with double PCL sign.',
+    'IMPRESSION:',
+    '- Medial meniscal bucket-handle tear.',
+  ].join('\n');
+
+  const duplicatePrefixChunk = [
+    '=== KNEE (R) MRI ===',
+    'Complete tear of anterior cruciate ligament with pivot-shift marrow edema.',
+    'IMPRESSION:',
+    '- Complete ACL tear.',
+  ].join('\n');
+
+  const sources = buildVirtualSourcesFromArchiveChunks({
+    chunks: [chunk1, duplicatePrefixChunk],
+    storeId: 'k1_mri_msk_x',
+    notebookLabel: 'MRI Knee Joint',
+    roundLabel: 'R1',
+  });
+
+  assert.equal(sources.length, 2);
+  assert.equal(sources[0].id, 'k1_mri_msk_x_R1_rep_1');
+  assert.equal(sources[0].title, 'Report: KNEE (R) MRI [MRI Knee Joint]');
+  assert.ok(sources[0].content.includes('pivot-shift marrow edema'));
+  assert.equal(sources[1].title, 'Report: KNEE (L) MRI [MRI Knee Joint]');
+
+  const fallback = buildVirtualSourcesFromArchiveChunks({
+    chunks: [],
+    storeId: 'k1_mri_msk_x',
+    notebookLabel: 'MRI Knee Joint',
+    roundLabel: 'R1',
+    fallbackSummaryText: 'Fallback archive summary excerpt.',
+  });
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].id, 'k1_mri_msk_x_R1_summary');
 });

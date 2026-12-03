@@ -6,37 +6,57 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
   Copy,
+  CornerDownRight,
+  Download,
+  FileText,
   Key,
+  MessageSquarePlus,
   PanelLeftOpen,
+  Pin,
+  Printer,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  Square,
+  Trash2,
 } from 'lucide-react';
 import { buildCombinedArchivePlan } from '../data/notebookCatalog';
 import { getAgenticRetrievalConfig } from '../services/geminiKeyManager';
 import type {
   ChatMessage,
+  ChatSession,
   Citation,
   CustomInstructionsConfig,
   Notebook,
+  Source,
 } from '../types/notebook';
+import type { NotebookSessionsState } from '../utils/storage';
 import { MarkdownWithCitations } from './MarkdownWithCitations';
 
 interface ChatPanelProps {
   notebook: Notebook;
+  sessionsState?: NotebookSessionsState;
   isLoadingSources?: boolean;
   isSending: boolean;
+  retrievalPhase?: string;
   streamingContent?: string;
   isSummarizing: boolean;
   isSidebarCollapsed: boolean;
   onExpandSidebar: () => void;
   onSendMessage: (question: string) => void;
+  onStopGeneration?: () => void;
   onRetryLastError: (failedAssistantMsgId: string) => void;
   onRefineRetrieval?: (assistantMsgId: string) => void;
   onClearChat: () => void;
+  onNewSession?: () => void;
+  onSelectSession?: (sessionId: string) => void;
+  onDeleteSession?: (sessionId: string) => void;
   onOpenConfigureChat: () => void;
   onSelectCitation: (citation: Citation) => void;
+  onInspectArchiveSource?: (source: Source) => void;
+  onSaveToNote?: (message: ChatMessage) => void;
   onRefreshSummary: () => void;
   apiKeyCount?: number;
   proxyConfigured?: boolean;
@@ -49,23 +69,112 @@ function getInstructionsSummaryLabel(_config: CustomInstructionsConfig): string 
   return '';
 }
 
+/**
+ * Strips "Attending Feedback & Teaching Points", inline [N] citation brackets,
+ * and markdown formatting artifacts so the report is ready for direct PACS/RIS paste.
+ */
+export function buildCleanReportForPacs(markdown: string): string {
+  const normalized = markdown.replace(/\r\n?/g, '\n');
+  const feedbackMatch = normalized.match(
+    /(?:^|\n)(?:---\s*\n+)?(?:#{1,6}\s*|\*{1,2})?\s*Attending Feedback\s*&\s*Teaching Points\b[\s\S]*$/i
+  );
+  let body = feedbackMatch
+    ? normalized.slice(0, feedbackMatch.index).trimEnd()
+    : normalized;
+
+  body = body
+    .replace(/[ \t]*\[(\d+(?:\s*,\s*\d+)*)\]/g, '')
+    .replace(/[ \t]+([.,;:!?])/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return body;
+}
+
+function exportMarkdownReport(notebookTitle: string, content: string): void {
+  const slug =
+    notebookTitle
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'radiology-report';
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${slug}-${new Date().toISOString().slice(0, 10)}.md`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function printReportSafely(notebookTitle: string, cleanReport: string): void {
+  const win = window.open('', '_blank', 'width=820,height=920');
+  if (!win) {
+    window.print();
+    return;
+  }
+  const doc = win.document;
+  doc.title = `${notebookTitle} — Report`;
+
+  const style = doc.createElement('style');
+  style.textContent =
+    'body{font-family:system-ui,-apple-system,sans-serif;max-width:740px;margin:32px auto;padding:0 20px;color:#0f172a;line-height:1.6;}h1{font-size:18px;border-bottom:1px solid #cbd5e1;padding-bottom:8px;margin-bottom:16px;}pre{white-space:pre-wrap;font-family:inherit;font-size:14px;margin:0;}';
+  doc.head.appendChild(style);
+
+  const heading = doc.createElement('h1');
+  heading.textContent = notebookTitle;
+  const pre = doc.createElement('pre');
+  pre.textContent = cleanReport;
+
+  doc.body.appendChild(heading);
+  doc.body.appendChild(pre);
+  win.focus();
+  win.print();
+}
+
 interface AssistantMessageCardProps {
+  notebookTitle: string;
   message: ChatMessage;
+  isLatestAssistant: boolean;
   isSending?: boolean;
+  hasAnyActiveGrounding: boolean;
   onSelectCitation: (citation: Citation) => void;
+  onInspectArchiveSource?: (source: Source) => void;
+  onSaveToNote?: (message: ChatMessage) => void;
+  onSendFollowUp: (question: string) => void;
   onRetry: (id: string) => void;
   onRefineRetrieval?: (id: string) => void;
 }
 
 function AssistantMessageCard({
+  notebookTitle,
   message,
+  isLatestAssistant,
   isSending = false,
+  hasAnyActiveGrounding,
   onSelectCitation,
+  onInspectArchiveSource,
+  onSaveToNote,
+  onSendFollowUp,
   onRetry,
   onRefineRetrieval,
 }: AssistantMessageCardProps) {
+  const citations = message.citations ?? [];
+  const referencedSources = message.referencedSources ?? [];
+  const followUpQuestions = message.followUpQuestions ?? [];
+
   const [copied, setCopied] = useState(false);
+  const [copiedClean, setCopiedClean] = useState(false);
+  const [pinned, setPinned] = useState(false);
   const [showCitationsList, setShowCitationsList] = useState(false);
+  const [showReferencedSources, setShowReferencedSources] = useState(
+    citations.length === 0 && referencedSources.length > 0
+  );
 
   const handleCopy = async () => {
     try {
@@ -75,6 +184,24 @@ function AssistantMessageCard({
     } catch {
       // Clipboard may be unavailable in restricted contexts.
     }
+  };
+
+  const handleCopyClean = async () => {
+    try {
+      const clean = buildCleanReportForPacs(message.content);
+      await navigator.clipboard.writeText(clean || message.content);
+      setCopiedClean(true);
+      window.setTimeout(() => setCopiedClean(false), 1800);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  };
+
+  const handlePinNote = () => {
+    if (!onSaveToNote) return;
+    onSaveToNote(message);
+    setPinned(true);
+    window.setTimeout(() => setPinned(false), 2000);
   };
 
   if (message.error) {
@@ -102,8 +229,6 @@ function AssistantMessageCard({
     );
   }
 
-  const citations = message.citations ?? [];
-
   return (
     <div className="space-y-3">
       {message.insufficientContext && (
@@ -122,8 +247,8 @@ function AssistantMessageCard({
         onSelectCitation={onSelectCitation}
       />
 
-      {/* Footer Actions & Expandable Exact Passages */}
-      <div className="pt-1 flex flex-wrap items-center gap-3 text-xs text-slate-500">
+      {/* Footer Actions & Provenance */}
+      <div className="pt-1 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs text-slate-500">
         <button
           type="button"
           onClick={handleCopy}
@@ -140,6 +265,66 @@ function AssistantMessageCard({
               <span>Copy</span>
             </>
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={handleCopyClean}
+          title="Copy report without Attending Feedback, [N] citation markers, or markdown for PACS/RIS paste"
+          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md hover:text-slate-800 hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+        >
+          {copiedClean ? (
+            <>
+              <Check className="w-3.5 h-3.5 text-emerald-600" />
+              <span className="text-emerald-700 font-medium">Copied Clean</span>
+            </>
+          ) : (
+            <>
+              <ClipboardCheck className="w-3.5 h-3.5" />
+              <span>Copy Clean Report</span>
+            </>
+          )}
+        </button>
+
+        {onSaveToNote && (
+          <button
+            type="button"
+            onClick={handlePinNote}
+            title="Save this cited snapshot to Notes"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md hover:text-slate-800 hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+          >
+            {pinned ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <span className="text-emerald-700 font-medium">Saved to note</span>
+              </>
+            ) : (
+              <>
+                <Pin className="w-3.5 h-3.5" />
+                <span>Save to note</span>
+              </>
+            )}
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => exportMarkdownReport(notebookTitle, message.content)}
+          title="Export as Markdown (.md)"
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:text-slate-800 hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+        >
+          <Download className="w-3.5 h-3.5" />
+          <span>.md</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => printReportSafely(notebookTitle, buildCleanReportForPacs(message.content))}
+          title="Print clean report"
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:text-slate-800 hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+        >
+          <Printer className="w-3.5 h-3.5" />
+          <span>Print</span>
         </button>
 
         {citations.length > 0 && (
@@ -188,6 +373,45 @@ function AssistantMessageCard({
         )}
       </div>
 
+      {/* Collapsible Referenced Archive Templates (Turn-1 Provenance without [N] clutter) */}
+      {referencedSources.length > 0 && (
+        <div className="rounded-xl border border-slate-200/90 bg-[#F8FAFC] px-3 py-2 space-y-2">
+          <button
+            type="button"
+            onClick={() => setShowReferencedSources((prev) => !prev)}
+            aria-expanded={showReferencedSources}
+            className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-slate-700 hover:text-[#1A73E8] transition-colors"
+          >
+            <span className="inline-flex items-center gap-1.5 tabular-nums">
+              <FileText className="w-3.5 h-3.5 text-[#1A73E8]" />
+              Referenced Archive Templates ({referencedSources.length})
+            </span>
+            {showReferencedSources ? (
+              <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+            )}
+          </button>
+
+          {showReferencedSources && (
+            <div className="flex flex-wrap gap-1.5 pt-0.5">
+              {referencedSources.map((src) => (
+                <button
+                  key={src.id}
+                  type="button"
+                  onClick={() => onInspectArchiveSource?.(src)}
+                  title={`Open ${src.title} in Source Viewer`}
+                  className="inline-flex items-center gap-1.5 max-w-[260px] px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:border-[#1A73E8]/50 hover:bg-[#E8F0FE]/50 text-[11.5px] font-medium text-slate-700 hover:text-[#0B57D0] transition-colors"
+                >
+                  <FileText className="w-3 h-3 text-[#1A73E8] shrink-0" />
+                  <span className="truncate">{src.title}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {showCitationsList && citations.length > 0 && (
         <div className="rounded-xl bg-[#F8FAFC] border border-slate-200/90 divide-y divide-slate-200/70 overflow-hidden">
           {citations.map((cit) => (
@@ -215,32 +439,65 @@ function AssistantMessageCard({
           ))}
         </div>
       )}
+
+      {/* Contextual Follow-Up Chips (shown under latest assistant reply) */}
+      {isLatestAssistant && !isSending && followUpQuestions.length > 0 && (
+        <div className="pt-1 space-y-1.5">
+          <p className="text-[11px] font-medium text-slate-500">
+            Suggested follow-ups
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {followUpQuestions.map((q, qIdx) => (
+              <button
+                key={`${message.id}-fu-${qIdx}`}
+                type="button"
+                disabled={isSending || !hasAnyActiveGrounding}
+                onClick={() => onSendFollowUp(q)}
+                className="inline-flex items-center gap-1.5 text-left px-3 py-1.5 rounded-xl border border-slate-200 bg-[#F8FAFC] hover:bg-[#E8F0FE]/60 hover:border-[#1A73E8]/40 text-xs font-medium text-slate-700 hover:text-[#0B57D0] transition-colors disabled:opacity-45"
+              >
+                <CornerDownRight className="w-3 h-3 text-[#1A73E8] shrink-0" />
+                <span>{q}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
 export function ChatPanel({
   notebook,
+  sessionsState,
   isLoadingSources = false,
   isSending,
+  retrievalPhase = '',
   streamingContent = '',
   isSummarizing,
   isSidebarCollapsed,
   onExpandSidebar,
   onSendMessage,
+  onStopGeneration,
   onRetryLastError,
   onRefineRetrieval,
   onClearChat,
+  onNewSession,
+  onSelectSession,
+  onDeleteSession,
   onOpenConfigureChat,
   onSelectCitation,
+  onInspectArchiveSource,
+  onSaveToNote,
   onRefreshSummary,
   apiKeyCount = 0,
   proxyConfigured = false,
   onOpenApiKeyModal,
 }: ChatPanelProps) {
   const [input, setInput] = useState('');
+  const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const sessionMenuRef = useRef<HTMLDivElement>(null);
 
   const selectedSources = notebook.sources.filter((s) => s.selected);
   const selectedCount = selectedSources.length;
@@ -259,7 +516,7 @@ export function ChatPanel({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [notebook.messages.length, isSending, streamingContent]);
+  }, [notebook.messages.length, isSending, streamingContent, retrievalPhase]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -267,6 +524,27 @@ export function ChatPanel({
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [input]);
+
+  useEffect(() => {
+    if (!sessionMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (sessionMenuRef.current && !sessionMenuRef.current.contains(e.target as Node)) {
+        setSessionMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [sessionMenuOpen]);
+
+  const sendWithAuthCheck = (text: string) => {
+    if (apiKeyCount === 0 && !proxyConfigured && onOpenApiKeyModal) {
+      onOpenApiKeyModal();
+      return;
+    }
+    const trimmed = text.trim();
+    if (!trimmed || isSending || !hasAnyActiveGrounding) return;
+    onSendMessage(trimmed);
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -280,6 +558,19 @@ export function ChatPanel({
     onSendMessage(trimmed);
   };
 
+  const sessions: ChatSession[] = sessionsState?.sessions ?? [];
+  const activeSession = sessions.find(
+    (s) => s.id === sessionsState?.activeSessionId
+  ) ?? sessions[0];
+
+  let latestAssistantIdx = -1;
+  for (let i = notebook.messages.length - 1; i >= 0; i--) {
+    if (notebook.messages[i].role === 'assistant') {
+      latestAssistantIdx = i;
+      break;
+    }
+  }
+
   return (
     <main
       aria-label="Chat"
@@ -287,7 +578,7 @@ export function ChatPanel({
     >
       {/* Chat Panel Header */}
       <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0">
           {isSidebarCollapsed && (
             <button
               type="button"
@@ -299,6 +590,109 @@ export function ChatPanel({
             </button>
           )}
           <h2 className="text-[15px] font-semibold text-slate-900">Chat</h2>
+
+          {/* Multi-Session Case Switcher */}
+          {sessions.length > 0 && onSelectSession && (
+            <div className="relative flex items-center gap-1" ref={sessionMenuRef}>
+              <button
+                type="button"
+                onClick={() => setSessionMenuOpen((prev) => !prev)}
+                aria-expanded={sessionMenuOpen}
+                aria-label="Switch case session"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200/70 text-xs font-medium text-slate-700 max-w-[180px] sm:max-w-[240px] transition-colors"
+              >
+                <span className="truncate">{activeSession?.title || 'Case 1'}</span>
+                {sessions.length > 1 && (
+                  <span className="text-[10px] font-semibold px-1 rounded bg-white text-slate-600 tabular-nums">
+                    {sessions.length}
+                  </span>
+                )}
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              </button>
+
+              {onNewSession && (
+                <button
+                  type="button"
+                  disabled={isSending}
+                  onClick={onNewSession}
+                  title="Start a new case session"
+                  aria-label="New case session"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-[#1A73E8] hover:bg-[#E8F0FE]/70 disabled:opacity-40 transition-colors"
+                >
+                  <MessageSquarePlus className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">New Case</span>
+                </button>
+              )}
+
+              {sessionMenuOpen && (
+                <div className="absolute left-0 top-full mt-1.5 w-72 bg-white border border-slate-200 rounded-xl shadow-xl py-1.5 z-40">
+                  <div className="px-3 py-1.5 border-b border-slate-100 flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Case Sessions ({sessions.length})
+                    </span>
+                    {onNewSession && (
+                      <button
+                        type="button"
+                        disabled={isSending}
+                        onClick={() => {
+                          onNewSession();
+                          setSessionMenuOpen(false);
+                        }}
+                        className="text-[11px] font-semibold text-[#1A73E8] hover:underline disabled:opacity-40"
+                      >
+                        + New Case
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-64 overflow-y-auto notebook-scroll py-1">
+                    {sessions.map((sess) => {
+                      const isCurrent = sess.id === activeSession?.id;
+                      return (
+                        <div
+                          key={sess.id}
+                          className={`mx-1 px-2.5 py-2 rounded-lg flex items-center gap-2 transition-colors ${
+                            isCurrent ? 'bg-[#E8F0FE]/80' : 'hover:bg-slate-100/80'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            disabled={isSending}
+                            onClick={() => {
+                              onSelectSession(sess.id);
+                              setSessionMenuOpen(false);
+                            }}
+                            className="flex-1 min-w-0 text-left disabled:opacity-50"
+                          >
+                            <p className="text-xs font-medium text-slate-900 truncate">
+                              {sess.title}
+                            </p>
+                            <p className="text-[10.5px] text-slate-500 tabular-nums">
+                              {sess.messages.length}{' '}
+                              {sess.messages.length === 1 ? 'message' : 'messages'}
+                            </p>
+                          </button>
+                          {onDeleteSession && (
+                            <button
+                              type="button"
+                              disabled={isSending}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteSession(sess.id);
+                              }}
+                              aria-label={`Delete ${sess.title}`}
+                              className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-40 shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -314,8 +708,9 @@ export function ChatPanel({
           {notebook.messages.length > 0 && (
             <button
               type="button"
+              disabled={isSending}
               onClick={onClearChat}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>Clear chat</span>
@@ -457,7 +852,7 @@ export function ChatPanel({
                             key={idx}
                             type="button"
                             disabled={isSending || !hasAnyActiveGrounding}
-                            onClick={() => onSendMessage(question)}
+                            onClick={() => sendWithAuthCheck(question)}
                             className="text-left px-4 py-2.5 rounded-xl border border-slate-200 bg-[#F8FAFC] hover:bg-[#E8F0FE]/50 hover:border-[#1A73E8]/40 text-sm text-slate-800 transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8]"
                           >
                             {question}
@@ -475,7 +870,7 @@ export function ChatPanel({
 
               {/* Message Feed */}
               <div className="space-y-6" data-testid="chat-messages">
-                {notebook.messages.map((msg) =>
+                {notebook.messages.map((msg, msgIdx) =>
                   msg.role === 'user' ? (
                     <div key={msg.id} className="flex justify-end">
                       <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-[#EEF2F7] px-4 py-3 text-[15px] leading-relaxed text-slate-900 whitespace-pre-wrap break-words">
@@ -485,9 +880,15 @@ export function ChatPanel({
                   ) : (
                     <div key={msg.id} className="max-w-full">
                       <AssistantMessageCard
+                        notebookTitle={notebook.title}
                         message={msg}
+                        isLatestAssistant={msgIdx === latestAssistantIdx}
                         isSending={isSending}
+                        hasAnyActiveGrounding={hasAnyActiveGrounding}
                         onSelectCitation={onSelectCitation}
+                        onInspectArchiveSource={onInspectArchiveSource}
+                        onSaveToNote={onSaveToNote}
+                        onSendFollowUp={sendWithAuthCheck}
                         onRetry={onRetryLastError}
                         onRefineRetrieval={onRefineRetrieval}
                       />
@@ -496,32 +897,44 @@ export function ChatPanel({
                 )}
 
                 {isSending && (
-                  streamingContent ? (
-                    <div role="status" aria-live="polite" className="space-y-2 py-1">
-                      <div className="flex items-center gap-2 text-[11px] font-medium text-[#1A73E8]">
-                        <span className="inline-block w-2 h-2 rounded-full bg-[#1A73E8] animate-pulse" />
-                        Streaming response...
+                  <div role="status" aria-live="polite" className="space-y-2.5 py-1">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-[#F0F4FB] border border-[#D3E3FD]/80 text-[11.5px] font-medium text-[#0B57D0]">
+                        <span className="inline-block w-2 h-2 rounded-full bg-[#1A73E8] animate-pulse shrink-0" />
+                        <span>
+                          {retrievalPhase ||
+                            (streamingContent
+                              ? 'Streaming response...'
+                              : 'Checking selected sources and verifying citations...')}
+                        </span>
                       </div>
+
+                      {onStopGeneration && (
+                        <button
+                          type="button"
+                          onClick={onStopGeneration}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 border border-slate-200 transition-colors shrink-0"
+                        >
+                          <Square className="w-3 h-3 fill-current" />
+                          <span>Stop</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {streamingContent ? (
                       <MarkdownWithCitations
                         content={streamingContent}
                         citations={[]}
                         onSelectCitation={onSelectCitation}
                       />
-                    </div>
-                  ) : (
-                    <div
-                      role="status"
-                      aria-live="polite"
-                      className="space-y-2.5 py-2 max-w-2xl"
-                    >
-                      <p className="text-xs font-medium text-slate-500">
-                        Checking selected sources and verifying citations...
-                      </p>
-                      <div className="h-3.5 bg-slate-100 rounded w-full animate-pulse" />
-                      <div className="h-3.5 bg-slate-100 rounded w-5/6 animate-pulse" />
-                      <div className="h-3.5 bg-slate-100 rounded w-2/3 animate-pulse" />
-                    </div>
-                  )
+                    ) : (
+                      <div className="space-y-2.5 py-1 max-w-2xl">
+                        <div className="h-3.5 bg-slate-100 rounded w-full animate-pulse" />
+                        <div className="h-3.5 bg-slate-100 rounded w-5/6 animate-pulse" />
+                        <div className="h-3.5 bg-slate-100 rounded w-2/3 animate-pulse" />
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 <div ref={scrollEndRef} />
@@ -613,14 +1026,26 @@ export function ChatPanel({
                     )}
                   </div>
 
-                  <button
-                    type="submit"
-                    disabled={!input.trim() || !hasAnyActiveGrounding || isSending}
-                    aria-label="Send question"
-                    className="w-9 h-9 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] disabled:bg-slate-200 disabled:text-slate-400 text-white flex items-center justify-center transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] focus-visible:ring-offset-1"
-                  >
-                    <ArrowUp className="w-4 h-4" strokeWidth={2.4} />
-                  </button>
+                  {isSending && onStopGeneration ? (
+                    <button
+                      type="button"
+                      onClick={onStopGeneration}
+                      aria-label="Stop generating"
+                      className="inline-flex items-center gap-1.5 px-3 h-9 rounded-full bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                      <span>Stop</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={!input.trim() || !hasAnyActiveGrounding || isSending}
+                      aria-label="Send question"
+                      className="w-9 h-9 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] disabled:bg-slate-200 disabled:text-slate-400 text-white flex items-center justify-center transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] focus-visible:ring-offset-1"
+                    >
+                      <ArrowUp className="w-4 h-4" strokeWidth={2.4} />
+                    </button>
+                  )}
                 </div>
               </form>
 

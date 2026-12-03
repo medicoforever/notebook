@@ -47,6 +47,12 @@ export interface Citation {
   passageId: string;
   exactQuote: string;
   explanation?: string;
+  score?: number;
+  chunkId?: string;
+  answerSpan?: {
+    start: number;
+    end: number;
+  };
 }
 
 export type RetrievalMode = 'long-context' | 'hybrid-rag' | 'file-search';
@@ -64,8 +70,40 @@ export interface ChatMessage {
   modelUsed?: string;
   retrievalNote?: string;
   citedSources?: Source[];
+  referencedSources?: Source[];
+  followUpQuestions?: string[];
   createdAt: string;
   error?: string;
+}
+
+export interface SavedNote {
+  id: string;
+  notebookId: string;
+  title: string;
+  content: string;
+  isReadOnlyCited: boolean;
+  citations?: Citation[];
+  citedSources?: Source[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  messages: ChatMessage[];
+  updatedAt: string;
+}
+
+export interface ArchiveSearchHit {
+  id: string;
+  title: string;
+  snippet: string;
+  fullText: string;
+  storeId: string;
+  notebookTitle: string;
+  score?: number;
+  source: Source;
 }
 
 export type ArchiveModalityFilter = 'auto' | 'MRI' | 'CT' | 'US' | 'ALL';

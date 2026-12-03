@@ -1,69 +1,12 @@
-import React, { useState } from 'react';
+import React from 'react';
 import type { Citation } from '../types/notebook';
 import { parseInlineCitations } from '../utils/promptBuilder';
+import { CitationPopover } from './CitationPopover';
 
 interface MarkdownWithCitationsProps {
   content: string;
   citations: Citation[];
   onSelectCitation: (citation: Citation) => void;
-}
-
-interface CitationButtonProps {
-  index: number;
-  citation?: Citation;
-  onSelectCitation: (citation: Citation) => void;
-}
-
-function CitationButton({
-  index,
-  citation,
-  onSelectCitation,
-}: CitationButtonProps) {
-  const [hovered, setHovered] = useState(false);
-
-  if (!citation) {
-    return (
-      <span className="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1 mx-0.5 text-[11px] font-mono font-medium text-slate-500 bg-slate-100 rounded-full align-baseline tabular-nums">
-        {index}
-      </span>
-    );
-  }
-
-  return (
-    <span
-      className="relative inline-block align-baseline mx-0.5"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-    >
-      <button
-        type="button"
-        onClick={() => onSelectCitation(citation)}
-        onFocus={() => setHovered(true)}
-        onBlur={() => setHovered(false)}
-        aria-label={`View citation ${index} from ${citation.sourceTitle}`}
-        className="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 text-[11px] font-mono font-semibold text-[#1A73E8] bg-[#E8F0FE] hover:bg-[#1A73E8] hover:text-white rounded-full transition-colors cursor-pointer tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1A73E8] focus-visible:ring-offset-1"
-      >
-        {index}
-      </button>
-
-      {hovered && (
-        <span
-          role="tooltip"
-          className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-72 p-3.5 bg-white border border-slate-200 text-slate-800 text-xs rounded-xl shadow-xl z-30 block text-left leading-relaxed"
-        >
-          <span className="block font-semibold text-slate-900 truncate mb-1">
-            {citation.sourceTitle}
-          </span>
-          <span className="block text-slate-600 line-clamp-4">
-            “{citation.exactQuote}”
-          </span>
-          <span className="block mt-2 text-[11px] text-[#1A73E8] font-medium">
-            Click to view in source ({citation.passageId})
-          </span>
-        </span>
-      )}
-    </span>
-  );
 }
 
 /**
@@ -82,7 +25,7 @@ function renderFormattedInline(
   citationSegments.forEach((segment, segIdx) => {
     if (segment.type === 'citation') {
       output.push(
-        <CitationButton
+        <CitationPopover
           key={`${keyPrefix}-cit-${segIdx}-${segment.index}`}
           index={segment.index}
           citation={citationMap.get(segment.index)}

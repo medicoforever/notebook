@@ -1,4 +1,5 @@
 import type { CustomInstructionsConfig, Source } from '../types/notebook';
+import { extractRetrievalQuery } from './hybridRag';
 
 export const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 10000;
 
@@ -140,4 +141,114 @@ export function parseInlineCitations(text: string): InlineSegment[] {
   }
 
   return segments;
+}
+
+export interface GeminiContentTurn {
+  role: 'user' | 'model';
+  parts: Array<{ text: string }>;
+}
+
+/**
+ * Converts chat history and the grounded current user prompt into Gemini's native
+ * alternating `contents` turn array, merging consecutive same-role entries safely.
+ */
+export function buildMultiTurnConversationContents(params: {
+  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  currentUserPrompt: string;
+  maxTurns?: number;
+}): GeminiContentTurn[] {
+  const maxTurns = params.maxTurns ?? 8;
+  const recent = params.history
+    .slice(-maxTurns)
+    .filter((t) => typeof t.content === 'string' && t.content.trim().length > 0);
+
+  const turns: GeminiContentTurn[] = [];
+  for (const item of recent) {
+    const mappedRole: 'user' | 'model' = item.role === 'assistant' ? 'model' : 'user';
+    const text = item.content.trim();
+    const prev = turns[turns.length - 1];
+    if (prev && prev.role === mappedRole) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${text}`;
+    } else {
+      turns.push({ role: mappedRole, parts: [{ text }] });
+    }
+  }
+
+  // Gemini generateContent requires conversation history to start with a 'user' turn.
+  while (turns.length > 0 && turns[0].role !== 'user') {
+    turns.shift();
+  }
+
+  const finalPrompt = params.currentUserPrompt.trim();
+  const last = turns[turns.length - 1];
+  if (last && last.role === 'user') {
+    last.parts[0].text = `${last.parts[0].text}\n\n${finalPrompt}`;
+  } else {
+    turns.push({ role: 'user', parts: [{ text: finalPrompt }] });
+  }
+
+  return turns;
+}
+
+/**
+ * Anchors Turn-2+ follow-up retrieval queries with the Turn-1 clinical findings/exam context
+ * so File Search and Hybrid RAG retain the active case even on short follow-up questions.
+ */
+export function buildContextualArchiveRetrievalQuery(params: {
+  currentQuestion: string;
+  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+}): string {
+  const current = params.currentQuestion.trim();
+  const priorUsers = params.history.filter(
+    (m) => m.role === 'user' && typeof m.content === 'string' && m.content.trim().length > 0
+  );
+  if (priorUsers.length === 0) {
+    return current;
+  }
+
+  const firstCaseRaw = priorUsers[0].content;
+  const firstCaseClinical = extractRetrievalQuery(firstCaseRaw).slice(0, 900).trim();
+  const currentDistilled = extractRetrievalQuery(current).trim();
+
+  if (!firstCaseClinical) {
+    return current;
+  }
+  // Avoid duplicating if the follow-up already embeds the Turn-1 findings
+  const prefixProbe = firstCaseClinical.slice(0, 40).toLowerCase();
+  if (prefixProbe && currentDistilled.toLowerCase().includes(prefixProbe)) {
+    return current;
+  }
+
+  return [
+    `Active case findings: ${firstCaseClinical}`,
+    `Follow-up focus: ${currentDistilled || current}`,
+  ].join('\n');
+}
+
+/**
+ * Generates concise, contextual Turn-2+ clinical follow-up chip prompts for drafted reports
+ * without incurring an extra LLM call.
+ */
+export function buildDraftingFollowUpQuestions(
+  answerText: string,
+  notebookTitle?: string
+): string[] {
+  const lower = answerText.toLowerCase();
+  const scope = notebookTitle ? ` for this ${notebookTitle} case` : '';
+  const chips: string[] = [];
+
+  if (lower.includes('attending feedback') || lower.includes('pertinent negative')) {
+    chips.push(`Which pertinent negatives${scope} should I explicitly verify on the images?`);
+  } else {
+    chips.push(`List key pertinent negatives and secondary signs${scope} to verify.`);
+  }
+
+  if (lower.includes('impression')) {
+    chips.push('Condense the IMPRESSION into crisp, high-yield consultant bullet points.');
+  } else {
+    chips.push(`Draft a concise IMPRESSION and differential diagnosis${scope}.`);
+  }
+
+  chips.push('What key measurements or grading criteria from the archive apply here?');
+  return chips.slice(0, 3);
 }

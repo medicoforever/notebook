@@ -1,4 +1,6 @@
+import type { Source } from '../types/notebook';
 import { computeLexicalScore, tokenizeForSearch } from './hybridRag';
+import { segmentSourceText } from './sourceChunking';
 
 export interface ParsedReportSegment {
   title: string;
@@ -231,4 +233,78 @@ export function stitchReportSegments(
     seen.add(key);
     return true;
   });
+}
+
+/**
+ * Splits raw File Search chunks into individual per-report virtual Sources on `=== TITLE ===`
+ * boundaries without extra API calls, deduplicating overlapping fragments.
+ */
+export function buildVirtualSourcesFromArchiveChunks(params: {
+  chunks: string[];
+  storeId: string;
+  notebookLabel: string;
+  roundLabel: string;
+  fallbackSummaryText?: string;
+}): Source[] {
+  const { chunks, storeId, notebookLabel, roundLabel, fallbackSummaryText } = params;
+  const cleanChunks = chunks.map((c) => c.trim()).filter(Boolean);
+
+  if (cleanChunks.length === 0) {
+    const summary = (fallbackSummaryText || '').trim();
+    if (!summary) return [];
+    return [
+      {
+        id: `${storeId}_${roundLabel}_summary`,
+        title: `Archive · ${notebookLabel} (${roundLabel})`,
+        type: 'text',
+        content: summary,
+        passages: segmentSourceText(summary),
+        customInstructions: '',
+        selected: true,
+        wordCount: summary.split(/\s+/).filter(Boolean).length,
+        addedAt: new Date().toISOString(),
+      },
+    ];
+  }
+
+  const rawSegments = splitArchiveChunksIntoReportSegments(cleanChunks);
+  const seenPrefixes = new Set<string>();
+  const dedupedSegments = rawSegments.filter((seg) => {
+    const key = seg.fullText.replace(/\s+/g, ' ').trim().slice(0, 180).toLowerCase();
+    if (key.length < 25 || seenPrefixes.has(key)) return false;
+    seenPrefixes.add(key);
+    return true;
+  });
+
+  if (dedupedSegments.length === 0) {
+    const joined = cleanChunks.join('\n\n');
+    return [
+      {
+        id: `${storeId}_${roundLabel}_raw`,
+        title: `Archive · ${notebookLabel} (${roundLabel})`,
+        type: 'text',
+        content: joined,
+        passages: segmentSourceText(joined),
+        customInstructions: '',
+        selected: true,
+        wordCount: joined.split(/\s+/).filter(Boolean).length,
+        addedAt: new Date().toISOString(),
+      },
+    ];
+  }
+
+  const now = new Date().toISOString();
+  return dedupedSegments.map((seg, idx) => ({
+    id: `${storeId}_${roundLabel}_rep_${idx + 1}`,
+    title: seg.title
+      ? `Report: ${seg.title} [${notebookLabel}]`
+      : `Archive · ${notebookLabel} (${roundLabel} #${idx + 1})`,
+    type: 'text',
+    content: seg.fullText,
+    passages: segmentSourceText(seg.fullText),
+    customInstructions: '',
+    selected: true,
+    wordCount: seg.fullText.split(/\s+/).filter(Boolean).length,
+    addedAt: now,
+  }));
 }

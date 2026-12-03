@@ -861,6 +861,9 @@ export function verifyAndAlignCitations(
     passageId: string;
     exactQuote: string;
     explanation?: string;
+    score?: number;
+    chunkId?: string;
+    answerSpan?: { start: number; end: number };
   }>,
   selectedSources: Source[]
 ): Citation[] {
@@ -892,6 +895,9 @@ export function verifyAndAlignCitations(
       passageId: finalPassage.id,
       exactQuote: quote || finalPassage.text.slice(0, 180),
       explanation: item.explanation?.trim() || undefined,
+      ...(typeof item.score === 'number' ? { score: item.score } : {}),
+      ...(item.chunkId ? { chunkId: item.chunkId } : {}),
+      ...(item.answerSpan ? { answerSpan: item.answerSpan } : {}),
     });
   }
 

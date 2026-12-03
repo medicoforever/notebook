@@ -1,4 +1,11 @@
-import type { ChatMessage, Notebook } from '../types/notebook';
+import type {
+  ChatMessage,
+  ChatSession,
+  Notebook,
+  SavedNote,
+  Source,
+  SourceGuide,
+} from '../types/notebook';
 import {
   BUILTIN_NOTEBOOK_CATALOG,
   instantiateCatalogNotebooks,
@@ -9,16 +16,25 @@ const WORKSPACE_STORAGE_KEY_V3 = 'sourcenotebook_workspace_v3';
 const LEGACY_KEYS = ['sourcenotebook_state_v1', 'sourcenotebook_workspace_v2'];
 
 const IDB_NAME = 'SourceNotebookDB';
-const IDB_VERSION = 4;
+const IDB_VERSION = 5;
 const IDB_STORE = 'state';
 const IDB_WORKSPACE_STORE = 'workspace';
 const IDB_EMBEDDINGS_STORE = 'embeddings';
 const IDB_PDF_BLOBS_STORE = 'pdfBlobs';
+const IDB_NOTES_STORE = 'notes';
+const IDB_SOURCE_GUIDES_STORE = 'sourceGuides';
+const IDB_SESSIONS_STORE = 'sessions';
 const IDB_WORKSPACE_KEY = 'workspace_v3';
+
+export interface NotebookSessionsState {
+  activeSessionId: string;
+  sessions: ChatSession[];
+}
 
 export interface PersistedNotebookUserState {
   messages: ChatMessage[];
   extraNotebookIds?: string[];
+  customSources?: Source[];
   updatedAt?: string;
 }
 
@@ -58,6 +74,15 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(IDB_PDF_BLOBS_STORE)) {
         db.createObjectStore(IDB_PDF_BLOBS_STORE);
       }
+      if (!db.objectStoreNames.contains(IDB_NOTES_STORE)) {
+        db.createObjectStore(IDB_NOTES_STORE);
+      }
+      if (!db.objectStoreNames.contains(IDB_SOURCE_GUIDES_STORE)) {
+        db.createObjectStore(IDB_SOURCE_GUIDES_STORE);
+      }
+      if (!db.objectStoreNames.contains(IDB_SESSIONS_STORE)) {
+        db.createObjectStore(IDB_SESSIONS_STORE);
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
@@ -71,10 +96,12 @@ export function extractWorkspaceV3(
   const byNotebookId: Record<string, PersistedNotebookUserState> = {};
   for (const nb of notebooks) {
     const extras = nb.archiveMode?.extraNotebookIds ?? [];
-    if (nb.messages.length > 0 || extras.length > 0) {
+    const customSources = Array.isArray(nb.sources) ? nb.sources : [];
+    if (nb.messages.length > 0 || extras.length > 0 || customSources.length > 0) {
       byNotebookId[nb.id] = {
         messages: nb.messages,
         ...(extras.length > 0 ? { extraNotebookIds: extras } : {}),
+        ...(customSources.length > 0 ? { customSources } : {}),
         updatedAt: nb.updatedAt,
       };
     }
@@ -84,6 +111,19 @@ export function extractWorkspaceV3(
     activeNotebookId,
     byNotebookId,
   };
+}
+
+function sanitizeCustomSources(raw: unknown): Source[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (s): s is Source =>
+      Boolean(s) &&
+      typeof s === 'object' &&
+      typeof (s as Source).id === 'string' &&
+      typeof (s as Source).title === 'string' &&
+      typeof (s as Source).content === 'string' &&
+      Array.isArray((s as Source).passages)
+  );
 }
 
 export function mergeCatalogWithWorkspace(
@@ -99,9 +139,11 @@ export function mergeCatalogWithWorkspace(
     const savedExtras = Array.isArray(saved.extraNotebookIds)
       ? saved.extraNotebookIds.filter((eid) => typeof eid === 'string' && eid !== nb.id && validIds.has(eid))
       : [];
+    const savedCustomSources = sanitizeCustomSources(saved.customSources);
     return {
       ...nb,
       messages: Array.isArray(saved.messages) ? saved.messages : [],
+      ...(savedCustomSources.length > 0 ? { sources: savedCustomSources } : {}),
       customInstructions: { ...LOCKED_CUSTOM_INSTRUCTIONS },
       archiveMode: nb.archiveMode
         ? {
@@ -256,4 +298,152 @@ export function loadWorkspaceState(): PersistedState & {
 
 export function saveWorkspaceState(notebooks: Notebook[], activeNotebookId: string): void {
   void saveWorkspaceStateAsync(notebooks, activeNotebookId);
+}
+
+/**
+ * Pure sanitization helper for persisted notes keyed by notebook ID.
+ */
+export function sanitizeSavedNotesMap(raw: unknown): Record<string, SavedNote[]> {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: Record<string, SavedNote[]> = {};
+  for (const [nbId, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(list)) continue;
+    const valid = list.filter(
+      (n): n is SavedNote =>
+        Boolean(n) &&
+        typeof n === 'object' &&
+        typeof (n as SavedNote).id === 'string' &&
+        typeof (n as SavedNote).content === 'string'
+    );
+    if (valid.length > 0) {
+      out[nbId] = valid.map((n) => ({
+        ...n,
+        notebookId: n.notebookId || nbId,
+        title: typeof n.title === 'string' && n.title.trim() ? n.title : 'Saved Note',
+        isReadOnlyCited: Boolean(n.isReadOnlyCited),
+      }));
+    }
+  }
+  return out;
+}
+
+/**
+ * Pure sanitization helper for persisted chat sessions keyed by notebook ID.
+ */
+export function sanitizeNotebookSessionsMap(
+  raw: unknown
+): Record<string, NotebookSessionsState> {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: Record<string, NotebookSessionsState> = {};
+  for (const [nbId, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Partial<NotebookSessionsState>;
+    const sessions = Array.isArray(obj.sessions)
+      ? obj.sessions.filter(
+          (s): s is ChatSession =>
+            Boolean(s) &&
+            typeof s === 'object' &&
+            typeof s.id === 'string' &&
+            Array.isArray(s.messages)
+        )
+      : [];
+    if (sessions.length === 0) continue;
+    const activeSessionId =
+      typeof obj.activeSessionId === 'string' &&
+      sessions.some((s) => s.id === obj.activeSessionId)
+        ? obj.activeSessionId
+        : sessions[0].id;
+    out[nbId] = { activeSessionId, sessions };
+  }
+  return out;
+}
+
+async function readAllStoreEntries<T>(storeName: string): Promise<Record<string, T>> {
+  const result: Record<string, T> = {};
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(storeName)) return result;
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          result[String(cursor.key)] = cursor.value as T;
+          cursor.continue();
+        } else {
+          resolve();
+        }
+      };
+      req.onerror = () => resolve();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB read errors
+  }
+  return result;
+}
+
+async function putStoreEntry(storeName: string, key: string, value: unknown): Promise<void> {
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(storeName)) return;
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB write errors
+  }
+}
+
+export async function loadNotesByNotebookFromIDB(): Promise<Record<string, SavedNote[]>> {
+  const raw = await readAllStoreEntries<SavedNote[]>(IDB_NOTES_STORE);
+  return sanitizeSavedNotesMap(raw);
+}
+
+export async function saveNotesForNotebookToIDB(
+  notebookId: string,
+  notes: SavedNote[]
+): Promise<void> {
+  await putStoreEntry(IDB_NOTES_STORE, notebookId, notes);
+}
+
+export async function loadSourceGuidesFromIDB(): Promise<Record<string, SourceGuide>> {
+  const raw = await readAllStoreEntries<SourceGuide>(IDB_SOURCE_GUIDES_STORE);
+  const clean: Record<string, SourceGuide> = {};
+  for (const [id, guide] of Object.entries(raw)) {
+    if (guide && typeof guide.summary === 'string') {
+      clean[id] = {
+        summary: guide.summary,
+        keyTopics: Array.isArray(guide.keyTopics) ? guide.keyTopics : [],
+      };
+    }
+  }
+  return clean;
+}
+
+export async function saveSourceGuideToIDB(
+  sourceId: string,
+  guide: SourceGuide
+): Promise<void> {
+  await putStoreEntry(IDB_SOURCE_GUIDES_STORE, sourceId, guide);
+}
+
+export async function loadSessionsByNotebookFromIDB(): Promise<
+  Record<string, NotebookSessionsState>
+> {
+  const raw = await readAllStoreEntries<NotebookSessionsState>(IDB_SESSIONS_STORE);
+  return sanitizeNotebookSessionsMap(raw);
+}
+
+export async function saveSessionsForNotebookToIDB(
+  notebookId: string,
+  sessionsState: NotebookSessionsState
+): Promise<void> {
+  await putStoreEntry(IDB_SESSIONS_STORE, notebookId, sessionsState);
 }

@@ -93,6 +93,9 @@ test('verifyAndAlignCitations realigns off-by-one passageId to the passage conta
         sourceId: 's1',
         passageId: 'P1', // intentionally wrong passageId
         exactQuote: 'p99 latency guarantee is 260 milliseconds',
+        score: 0.82,
+        chunkId: 'chunk-42',
+        answerSpan: { start: 10, end: 45 },
       },
     ],
     [src]
@@ -101,6 +104,9 @@ test('verifyAndAlignCitations realigns off-by-one passageId to the passage conta
   assert.equal(aligned.length, 1);
   assert.equal(aligned[0].passageId, 'P2');
   assert.equal(aligned[0].sourceTitle, 'SLA');
+  assert.equal(aligned[0].score, 0.82);
+  assert.equal(aligned[0].chunkId, 'chunk-42');
+  assert.deepEqual(aligned[0].answerSpan, { start: 10, end: 45 });
 });
 
 test('decomposeClinicalFindings preserves Clinical profile clinical findings and strips boilerplate prefix', () => {

@@ -1,5 +1,6 @@
 import type {
   ArchiveModeConfig,
+  ArchiveSearchHit,
   Citation,
   CustomInstructionsConfig,
   RetrievalMode,
@@ -15,7 +16,10 @@ import {
   CombinedArchiveRequestTarget,
 } from '../data/notebookCatalog';
 import {
+  buildContextualArchiveRetrievalQuery,
+  buildDraftingFollowUpQuestions,
   buildGroundedSystemInstruction,
+  buildMultiTurnConversationContents,
   buildSourceContextBlock,
   validateCustomInstructions,
 } from '../utils/promptBuilder';
@@ -33,6 +37,7 @@ import {
 } from '../utils/hybridRag';
 import { findQuoteRange, segmentSourceText } from '../utils/sourceChunking';
 import {
+  buildVirtualSourcesFromArchiveChunks,
   extractContinuationAnchors,
   splitArchiveChunksIntoReportSegments,
   stitchReportSegments,
@@ -92,6 +97,21 @@ export interface GroundedChatResponse {
   modelUsed?: string;
   retrievalNote?: string;
   retrievedSources?: Source[];
+  referencedSources?: Source[];
+  followUpQuestions?: string[];
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('Request aborted', 'AbortError');
+  }
 }
 
 function collectCitedSources(citations: Citation[], candidates: Source[]): Source[] {
@@ -168,8 +188,9 @@ export async function verifyArchiveProxy(
  */
 export async function executeWithKeyRotation<T>(
   requestFn: (key: string, keyRecord: ApiKeyRecord) => Promise<T>,
-  options?: { operationName?: string; max503Attempts?: number }
+  options?: { operationName?: string; max503Attempts?: number; signal?: AbortSignal }
 ): Promise<T> {
+  throwIfAborted(options?.signal);
   const allKeys = getStoredApiKeys();
   if (allKeys.length === 0) {
     if (isArchiveProxyConfigured()) {
@@ -193,6 +214,7 @@ export async function executeWithKeyRotation<T>(
   const max503 = options?.max503Attempts ?? 2;
 
   while (attemptedIds.size < allKeys.length) {
+    throwIfAborted(options?.signal);
     const candidate = pickRandomKey(attemptedIds);
     if (!candidate) break;
 
@@ -204,6 +226,9 @@ export async function executeWithKeyRotation<T>(
       updateApiKeyStatus(candidate.id, 'active');
       return result;
     } catch (rawError: unknown) {
+      if (isAbortError(rawError) || options?.signal?.aborted) {
+        throw rawError;
+      }
       const error = rawError as GeminiApiError;
       const status = error.status || 500;
       const message = error.message || 'Unknown Gemini API error';
@@ -261,8 +286,10 @@ export async function executeWithKeyRotation<T>(
 async function callGeminiGenerate(
   apiKey: string,
   model: string,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  signal?: AbortSignal
 ): Promise<any> {
+  throwIfAborted(signal);
   const isProxy = apiKey === PROXY_KEY_SENTINEL;
   const proxyCfg = isProxy ? getArchiveProxyConfig() : null;
   const url = isProxy
@@ -278,6 +305,7 @@ async function callGeminiGenerate(
         : { 'X-Goog-Api-Client': 'sourcenotebook-web/1.0' }),
     },
     body: JSON.stringify(isProxy ? { model, stream: false, payload: body } : body),
+    signal,
   });
 
   const json = await res.json();
@@ -418,8 +446,10 @@ async function callGeminiStream(
   apiKey: string,
   model: string,
   body: Record<string, unknown>,
-  onTextDelta?: (accumulatedRawText: string) => void
+  onTextDelta?: (accumulatedRawText: string) => void,
+  signal?: AbortSignal
 ): Promise<any> {
+  throwIfAborted(signal);
   const isProxy = apiKey === PROXY_KEY_SENTINEL;
   const proxyCfg = isProxy ? getArchiveProxyConfig() : null;
   const url = isProxy
@@ -435,6 +465,7 @@ async function callGeminiStream(
         : { 'X-Goog-Api-Client': 'sourcenotebook-web/1.0' }),
     },
     body: JSON.stringify(isProxy ? { model, stream: true, payload: body } : body),
+    signal,
   });
 
   if (!res.ok) {
@@ -520,6 +551,10 @@ async function callGeminiStream(
   };
 
   while (true) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw new DOMException('Request aborted', 'AbortError');
+    }
     const { value, done } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
@@ -655,7 +690,7 @@ function buildCitationsFromGroundingMetadata(
   const citations: Citation[] = [];
   const dedupeKeyToIndex = new Map<string, number>();
 
-  const ensureChunkCitation = (chunkIdx: number): number | null => {
+  const ensureChunkCitation = (chunkIdx: number, score?: number): number | null => {
     if (chunkToCitation.has(chunkIdx)) {
       return chunkToCitation.get(chunkIdx)!;
     }
@@ -672,7 +707,15 @@ function buildCitationsFromGroundingMetadata(
     }
 
     const nextIndex = citations.length + 1;
-    citations.push({ ...resolved, index: nextIndex });
+    const chunkUri = typeof chunk?.retrievedContext?.uri === 'string'
+      ? chunk.retrievedContext.uri
+      : undefined;
+    citations.push({
+      ...resolved,
+      index: nextIndex,
+      chunkId: chunkUri || `fs-chunk-${chunkIdx}`,
+      ...(typeof score === 'number' ? { score } : {}),
+    });
     dedupeKeyToIndex.set(dedupeKey, nextIndex);
     chunkToCitation.set(chunkIdx, nextIndex);
     return nextIndex;
@@ -688,14 +731,25 @@ function buildCitationsFromGroundingMetadata(
 
   const insertions: Array<{ pos: number; markers: string }> = [];
   for (const sup of supports) {
-    const indices = Array.isArray(sup?.groundingChunkIndices) ? sup.groundingChunkIndices : [];
-    const citNums = Array.from(
-      new Set(indices.map((idx: number) => ensureChunkCitation(idx)).filter((n: number | null): n is number => n !== null))
+    const indices: number[] = Array.isArray(sup?.groundingChunkIndices)
+      ? sup.groundingChunkIndices.filter((x: unknown): x is number => typeof x === 'number')
+      : [];
+    const scores: unknown[] = Array.isArray(sup?.confidenceScores) ? sup.confidenceScores : [];
+    const citNums: number[] = Array.from(
+      new Set<number>(
+        indices
+          .map((idx: number, i: number) =>
+            ensureChunkCitation(idx, typeof scores[i] === 'number' ? (scores[i] as number) : undefined)
+          )
+          .filter((n: number | null): n is number => n !== null)
+      )
     );
     if (citNums.length === 0) continue;
 
+    let insertStart: number | null = null;
     let insertPos: number | null = null;
     const segText = typeof sup?.segment?.text === 'string' ? sup.segment.text.trim() : '';
+    const startByte = typeof sup?.segment?.startIndex === 'number' ? sup.segment.startIndex : null;
     const endByte = typeof sup?.segment?.endIndex === 'number' ? sup.segment.endIndex : null;
 
     if (endByte !== null) {
@@ -704,20 +758,31 @@ function buildCitationsFromGroundingMetadata(
         const winStart = Math.max(0, approxCharEnd - segText.length - 40);
         const foundAt = rawText.indexOf(segText, winStart);
         if (foundAt !== -1) {
+          insertStart = foundAt;
           insertPos = foundAt + segText.length;
         }
       }
       if (insertPos === null) {
+        insertStart = startByte !== null ? byteOffsetToCharIdx(startByte) : Math.max(0, approxCharEnd - segText.length);
         insertPos = Math.min(rawText.length, approxCharEnd);
       }
     } else if (segText) {
       const foundAt = rawText.indexOf(segText);
       if (foundAt !== -1) {
+        insertStart = foundAt;
         insertPos = foundAt + segText.length;
       }
     }
 
     if (insertPos !== null) {
+      if (insertStart !== null) {
+        for (const cNum of citNums) {
+          const citObj = citations[cNum - 1];
+          if (citObj && !citObj.answerSpan) {
+            citObj.answerSpan = { start: insertStart, end: insertPos };
+          }
+        }
+      }
       insertions.push({
         pos: insertPos,
         markers: citNums.map((n) => `[${n}]`).join(''),
@@ -746,8 +811,10 @@ function buildCitationsFromGroundingMetadata(
  * Batch embed texts in parallel across active API keys with persistent IndexedDB + memory cache.
  */
 export async function embedTextsWithCacheClient(
-  texts: string[]
+  texts: string[],
+  options?: { signal?: AbortSignal }
 ): Promise<Array<number[] | null>> {
+  throwIfAborted(options?.signal);
   const results: Array<number[] | null> = new Array(texts.length).fill(null);
   const hashes = texts.map((t) => simpleHash(t));
   const unresolvedIndices: number[] = [];
@@ -801,62 +868,86 @@ export async function embedTextsWithCacheClient(
     }
     const newIdbEntries: Array<{ hash: string; vector: number[] }> = [];
 
-    await Promise.all(
-      batches.map(async (batch, batchIdx) => {
-        try {
-          const preferredKey =
-            activePool.length > 0 ? activePool[batchIdx % activePool.length] : null;
+    // Cap concurrency to 2 in 1-key mode to avoid RPM bursts on batchEmbedContents
+    const concurrency = activePool.length <= 1 ? 2 : Math.min(activePool.length, 6);
+    let nextBatchIdx = 0;
 
-          const callEmbed = async (apiKey: string) => {
-            const url = `${GEMINI_API_BASE}/models/${RAG_EMBEDDING_MODEL}:batchEmbedContents?key=${apiKey}`;
-            const res = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                requests: batch.texts.map((t) => ({
-                  model: `models/${RAG_EMBEDDING_MODEL}`,
-                  content: { parts: [{ text: t }] },
-                })),
-              }),
+    const processBatch = async (
+      batch: { indices: number[]; texts: string[]; hashes: string[] },
+      batchIdx: number
+    ) => {
+      throwIfAborted(options?.signal);
+      try {
+        const preferredKey =
+          activePool.length > 0 ? activePool[batchIdx % activePool.length] : null;
+
+        const callEmbed = async (apiKey: string) => {
+          throwIfAborted(options?.signal);
+          const url = `${GEMINI_API_BASE}/models/${RAG_EMBEDDING_MODEL}:batchEmbedContents?key=${apiKey}`;
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              requests: batch.texts.map((t) => ({
+                model: `models/${RAG_EMBEDDING_MODEL}`,
+                content: { parts: [{ text: t }] },
+              })),
+            }),
+            signal: options?.signal,
+          });
+          const json = await res.json();
+          if (!res.ok) {
+            const err = new Error(json.error?.message || 'Embedding error') as GeminiApiError;
+            err.status = res.status;
+            throw err;
+          }
+          return json;
+        };
+
+        let response: any;
+        if (preferredKey) {
+          try {
+            response = await callEmbed(preferredKey.key);
+            updateApiKeyStatus(preferredKey.id, 'active');
+          } catch (err) {
+            if (isAbortError(err) || options?.signal?.aborted) throw err;
+            response = await executeWithKeyRotation((key) => callEmbed(key), {
+              signal: options?.signal,
             });
-            const json = await res.json();
-            if (!res.ok) {
-              const err = new Error(json.error?.message || 'Embedding error') as GeminiApiError;
-              err.status = res.status;
-              throw err;
-            }
-            return json;
-          };
-
-          let response: any;
-          if (preferredKey) {
-            try {
-              response = await callEmbed(preferredKey.key);
-              updateApiKeyStatus(preferredKey.id, 'active');
-            } catch {
-              response = await executeWithKeyRotation((key) => callEmbed(key));
-            }
-          } else {
-            response = await executeWithKeyRotation((key) => callEmbed(key));
           }
+        } else {
+          response = await executeWithKeyRotation((key) => callEmbed(key), {
+            signal: options?.signal,
+          });
+        }
 
-          const embeddings = response.embeddings ?? [];
-          for (let j = 0; j < batch.texts.length; j++) {
-            const values = embeddings[j]?.values;
-            if (Array.isArray(values) && values.length > 0) {
-              const origIdx = batch.indices[j];
-              const hash = batch.hashes[j];
-              results[origIdx] = values;
-              if (embeddingCache.size >= MAX_EMBEDDING_CACHE) {
-                const oldestKey = embeddingCache.keys().next().value;
-                if (oldestKey) embeddingCache.delete(oldestKey);
-              }
-              embeddingCache.set(hash, values);
-              newIdbEntries.push({ hash, vector: values });
+        const embeddings = response.embeddings ?? [];
+        for (let j = 0; j < batch.texts.length; j++) {
+          const values = embeddings[j]?.values;
+          if (Array.isArray(values) && values.length > 0) {
+            const origIdx = batch.indices[j];
+            const hash = batch.hashes[j];
+            results[origIdx] = values;
+            if (embeddingCache.size >= MAX_EMBEDDING_CACHE) {
+              const oldestKey = embeddingCache.keys().next().value;
+              if (oldestKey) embeddingCache.delete(oldestKey);
             }
+            embeddingCache.set(hash, values);
+            newIdbEntries.push({ hash, vector: values });
           }
-        } catch {
-          // If embedding fails across keys, lexical RRF is used as fallback.
+        }
+      } catch (err) {
+        if (isAbortError(err) || options?.signal?.aborted) throw err;
+        // If embedding fails across keys, lexical RRF is used as fallback.
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, batches.length) }, async () => {
+        while (nextBatchIdx < batches.length) {
+          throwIfAborted(options?.signal);
+          const idx = nextBatchIdx++;
+          await processBatch(batches[idx], idx);
         }
       })
     );
@@ -1037,6 +1128,315 @@ function isStyleDraftingMode(
   );
 }
 
+const FS_RETRIEVER_MODELS = [
+  'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+];
+
+function resolveArchivePlanRequests(params: {
+  primaryNotebookId?: string;
+  archiveMode?: ArchiveModeConfig;
+  distilledQuery: string;
+}): {
+  planRequests: Array<CombinedArchiveRequestTarget & { store: ArchiveShardStore }>;
+  combinedNotebookCount: number;
+} {
+  const { primaryNotebookId, archiveMode, distilledQuery } = params;
+  const storeById = new Map(ARCHIVE_SHARD_STORES.map((s) => [s.id, s]));
+  let planRequests: Array<CombinedArchiveRequestTarget & { store: ArchiveShardStore }> = [];
+  let combinedNotebookCount = 1;
+
+  if (primaryNotebookId) {
+    const plan = buildCombinedArchivePlan(
+      primaryNotebookId,
+      archiveMode?.extraNotebookIds ?? []
+    );
+    combinedNotebookCount = plan.combinedNotebooks.length;
+    planRequests = plan.requests
+      .map((r) => {
+        const st = storeById.get(r.storeId);
+        return st ? { ...r, store: st } : null;
+      })
+      .filter((x): x is CombinedArchiveRequestTarget & { store: ArchiveShardStore } => x !== null);
+  }
+
+  if (planRequests.length === 0) {
+    const rankedStores = selectArchiveStoresForQuery(
+      distilledQuery,
+      archiveMode?.modalityFilter ?? 'auto',
+      3,
+      archiveMode?.storeIds
+    );
+    const fallbackFilter = archiveMode?.metadataFilter?.trim() || '';
+    planRequests = rankedStores.map((st) => ({
+      storeId: st.id,
+      metadataFilter: fallbackFilter,
+      notebookIds: [],
+      notebookTitles: [st.region],
+      store: st,
+    }));
+  }
+
+  return { planRequests, combinedNotebookCount };
+}
+
+async function executeArchiveFileSearchTargets(params: {
+  runnableRequests: Array<CombinedArchiveRequestTarget & { store: ArchiveShardStore }>;
+  keyByMask: Map<string, string>;
+  proxyCfg: ReturnType<typeof getArchiveProxyConfig>;
+  proxyReady: boolean;
+  queryText: string;
+  topK: number;
+  roundLabel: string;
+  seenChunkHashes: Set<string>;
+  collectRawChunks?: string[];
+  signal?: AbortSignal;
+}): Promise<Source[]> {
+  const {
+    runnableRequests,
+    keyByMask,
+    proxyCfg,
+    proxyReady,
+    queryText,
+    topK,
+    roundLabel,
+    seenChunkHashes,
+    collectRawChunks,
+    signal,
+  } = params;
+  throwIfAborted(signal);
+
+  const localTargets: Array<{
+    req: CombinedArchiveRequestTarget & { store: ArchiveShardStore };
+    ownerKey: string;
+  }> = [];
+  const proxyTargets: Array<CombinedArchiveRequestTarget & { store: ArchiveShardStore }> = [];
+
+  for (const req of runnableRequests) {
+    const ownerKey = keyByMask.get(req.store.keyMask);
+    if (ownerKey) {
+      localTargets.push({ req, ownerKey });
+    } else if (proxyReady) {
+      proxyTargets.push(req);
+    }
+  }
+
+  const localPromise = Promise.all(
+    localTargets.map(async ({ req, ownerKey }) => {
+      throwIfAborted(signal);
+      const filter = req.metadataFilter?.trim() || undefined;
+      for (const rModel of FS_RETRIEVER_MODELS) {
+        try {
+          const body: Record<string, unknown> = {
+            contents: [{ role: 'user', parts: [{ text: queryText }] }],
+            tools: [
+              {
+                fileSearch: {
+                  fileSearchStoreNames: [req.store.storeName],
+                  topK,
+                  ...(filter ? { metadataFilter: filter } : {}),
+                },
+              },
+            ],
+            generationConfig: {
+              thinkingConfig: buildThinkingConfigForModel(rModel, 'minimal'),
+            },
+          };
+          const resJson = await callGeminiGenerate(ownerKey, rModel, body, signal);
+          const gm = resJson?.candidates?.[0]?.groundingMetadata;
+          const rawChunks: string[] = Array.isArray(gm?.groundingChunks)
+            ? gm.groundingChunks
+                .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
+                .filter(Boolean)
+            : [];
+          const hadPriorChunks = seenChunkHashes.size > 0;
+          const deduped = rawChunks.filter((txt: string) => {
+            const h = simpleHash(txt.slice(0, 260));
+            if (seenChunkHashes.has(h)) return false;
+            seenChunkHashes.add(h);
+            if (collectRawChunks) collectRawChunks.push(txt);
+            return true;
+          });
+          const summaryTxt = !hadPriorChunks && deduped.length === 0 ? extractResponseText(resJson) : '';
+          const label =
+            req.notebookTitles.length > 0 ? req.notebookTitles.join(' + ') : req.store.region;
+          const splitSources = buildVirtualSourcesFromArchiveChunks({
+            chunks: deduped,
+            storeId: req.store.id,
+            notebookLabel: label,
+            roundLabel,
+            fallbackSummaryText: summaryTxt,
+          });
+          if (splitSources.length > 0) return splitSources;
+        } catch (err) {
+          if (isAbortError(err) || signal?.aborted) throw err;
+          // Try next retriever model
+        }
+      }
+      return [] as Source[];
+    })
+  );
+
+  const proxyPromise: Promise<Source[]> =
+    proxyTargets.length > 0 && proxyReady
+      ? (async () => {
+          const batches: Array<typeof proxyTargets> = [];
+          for (let i = 0; i < proxyTargets.length; i += 12) {
+            batches.push(proxyTargets.slice(i, i + 12));
+          }
+          const batchResults = await Promise.all(
+            batches.map(async (batch, bIdx) => {
+              throwIfAborted(signal);
+              const reqHeaders: Record<string, string> = {
+                'Content-Type': 'application/json',
+                'X-Archive-Client': 'sourcenotebook-key-only',
+              };
+              if (proxyCfg.passcode) {
+                reqHeaders['X-Archive-Passcode'] = proxyCfg.passcode;
+              }
+              const res = await fetch(`${proxyCfg.workerUrl}/archive-retrieve`, {
+                method: 'POST',
+                headers: reqHeaders,
+                body: JSON.stringify({
+                  requests: batch.map((target) => ({
+                    storeId: target.store.id,
+                    keyMask: target.store.keyMask,
+                    storeName: target.store.storeName,
+                    query: queryText,
+                    topK,
+                    ...(target.metadataFilter?.trim()
+                      ? { metadataFilter: target.metadataFilter.trim() }
+                      : {}),
+                  })),
+                }),
+                signal,
+              });
+              const json = await res.json().catch(() => ({}));
+              if (!res.ok) {
+                throw new Error(
+                  json.error?.message ||
+                    `Shared Archive Proxy error (HTTP ${res.status}). Check Worker URL and passcode.`
+                );
+              }
+              const items: any[] = Array.isArray(json.results) ? json.results : [];
+              return items.flatMap((item, idx): Source[] => {
+                const target = batch[idx];
+                if (!target) return [];
+                const chunks: string[] = Array.isArray(item.chunks) ? item.chunks : [];
+                const hadPriorChunks = seenChunkHashes.size > 0;
+                const deduped = chunks.filter((txt) => {
+                  const clean = txt.trim();
+                  if (!clean) return false;
+                  const h = simpleHash(clean.slice(0, 260));
+                  if (seenChunkHashes.has(h)) return false;
+                  seenChunkHashes.add(h);
+                  if (collectRawChunks) collectRawChunks.push(clean);
+                  return true;
+                });
+                const summaryTxt =
+                  !hadPriorChunks && deduped.length === 0 ? String(item.summaryText || '') : '';
+                const label =
+                  target.notebookTitles.length > 0
+                    ? target.notebookTitles.join(' + ')
+                    : target.store.region;
+                return buildVirtualSourcesFromArchiveChunks({
+                  chunks: deduped,
+                  storeId: target.store.id,
+                  notebookLabel: label,
+                  roundLabel: `${roundLabel}_${bIdx}_${idx}`,
+                  fallbackSummaryText: summaryTxt,
+                });
+              });
+            })
+          );
+          return batchResults.flat();
+        })()
+      : Promise.resolve([] as Source[]);
+
+  const [localRes, proxyRes] = await Promise.all([localPromise, proxyPromise]);
+  return [...localRes.flat(), ...proxyRes];
+}
+
+async function callGeminiWithModelFallback(params: {
+  primaryModel: string;
+  payload: Record<string, unknown>;
+  thinkingLevel?: Exclude<ThinkingLevelOption, 'auto'>;
+  useFileSearchPool?: boolean;
+  forcedKey?: string;
+  signal?: AbortSignal;
+}): Promise<{ json: any; modelUsed: string }> {
+  const {
+    primaryModel,
+    payload,
+    thinkingLevel,
+    useFileSearchPool = false,
+    forcedKey,
+    signal,
+  } = params;
+  const autoFallback = getAutoModelFallback();
+  const pool = useFileSearchPool ? FILE_SEARCH_FALLBACK_MODELS : HYBRID_RAG_FALLBACK_MODELS;
+  const candidates = autoFallback
+    ? [primaryModel, ...pool.filter((m) => m !== primaryModel)]
+    : [primaryModel];
+
+  let lastErr: unknown;
+  for (const candidateModel of candidates) {
+    throwIfAborted(signal);
+    const thinkingCfg = thinkingLevel
+      ? buildThinkingConfigForModel(candidateModel, thinkingLevel)
+      : undefined;
+    const baseGenCfg =
+      (payload.generationConfig as Record<string, unknown> | undefined) ?? {};
+    const requestPayload = thinkingCfg
+      ? { ...payload, generationConfig: { ...baseGenCfg, thinkingConfig: thinkingCfg } }
+      : payload;
+
+    const exec = (p: Record<string, unknown>) =>
+      forcedKey
+        ? callGeminiGenerate(forcedKey, candidateModel, p, signal)
+        : executeWithKeyRotation((key) => callGeminiGenerate(key, candidateModel, p, signal), {
+            signal,
+          });
+
+    try {
+      const json = await exec(requestPayload);
+      return { json, modelUsed: candidateModel };
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) throw err;
+      lastErr = err;
+      const status = (err as GeminiApiError)?.status;
+      const msg = err instanceof Error ? err.message : '';
+      if (thinkingLevel === 'minimal' && /minimal is not supported/i.test(msg)) {
+        try {
+          const retryThinking = buildThinkingConfigForModel(candidateModel, 'low');
+          const retryPayload = {
+            ...payload,
+            generationConfig: { ...baseGenCfg, thinkingConfig: retryThinking },
+          };
+          const json = await exec(retryPayload);
+          return { json, modelUsed: candidateModel };
+        } catch (retryErr) {
+          if (isAbortError(retryErr) || signal?.aborted) throw retryErr;
+          lastErr = retryErr;
+        }
+      }
+      const retryStatus = (lastErr as GeminiApiError)?.status;
+      const retryMsg = lastErr instanceof Error ? lastErr.message : '';
+      const shouldFallback =
+        autoFallback &&
+        (retryStatus === 503 ||
+          retryStatus === 429 ||
+          retryStatus === 404 ||
+          /UNAVAILABLE|high demand|quota|not found/i.test(retryMsg));
+      if (!shouldFallback) {
+        throw lastErr;
+      }
+    }
+  }
+  throw lastErr;
+}
+
 /**
  * Primary Grounded Chat reasoning:
  * - Uses selected model (gemini-4-hydrogen, gemini-4-neon, gemini-3.8-flash, etc.)
@@ -1054,6 +1454,7 @@ export async function queryGroundedChatClient(params: {
   forceAgenticDeepen?: boolean;
   previousWeakAnswer?: string;
   onStreamDelta?: (partialText: string) => void;
+  signal?: AbortSignal;
 }): Promise<GroundedChatResponse> {
   const {
     question,
@@ -1066,7 +1467,9 @@ export async function queryGroundedChatClient(params: {
     forceAgenticDeepen = false,
     previousWeakAnswer,
     onStreamDelta,
+    signal,
   } = params;
+  throwIfAborted(signal);
   const selectedSources = sources.filter((s) => s.selected);
   const archiveEnabled = Boolean(archiveMode?.enabled);
 
@@ -1081,9 +1484,13 @@ export async function queryGroundedChatClient(params: {
 
   const primaryModel = overrideModel || getSelectedModel();
   const draftingMode = isStyleDraftingMode(customInstructions, question);
+  const contextualRetrievalQuestion = buildContextualArchiveRetrievalQuery({
+    currentQuestion: question,
+    history,
+  });
   const tuningConfig = getRetrievalTuningConfig();
   const retrievalParams = resolveAdaptiveRetrievalParams({
-    query: question,
+    query: contextualRetrievalQuestion,
     draftingMode,
     config: tuningConfig,
   });
@@ -1099,6 +1506,7 @@ export async function queryGroundedChatClient(params: {
     forcedKey?: string,
     streamJsonAnswerOnly = false
   ) => {
+    throwIfAborted(signal);
     const modelThinkingLevel = resolveEffectiveThinkingLevel(
       targetModel,
       customInstructions,
@@ -1129,19 +1537,23 @@ export async function queryGroundedChatClient(params: {
     const run = (p: Record<string, unknown>) => {
       if (streamingEnabled && handleStreamRaw) {
         return forcedKey
-          ? callGeminiStream(forcedKey, targetModel, p, handleStreamRaw)
-          : executeWithKeyRotation((key) =>
-              callGeminiStream(key, targetModel, p, handleStreamRaw)
+          ? callGeminiStream(forcedKey, targetModel, p, handleStreamRaw, signal)
+          : executeWithKeyRotation(
+              (key) => callGeminiStream(key, targetModel, p, handleStreamRaw, signal),
+              { signal }
             );
       }
       return forcedKey
-        ? callGeminiGenerate(forcedKey, targetModel, p)
-        : executeWithKeyRotation((key) => callGeminiGenerate(key, targetModel, p));
+        ? callGeminiGenerate(forcedKey, targetModel, p, signal)
+        : executeWithKeyRotation((key) => callGeminiGenerate(key, targetModel, p, signal), {
+            signal,
+          });
     };
 
     try {
       return await run(payload);
     } catch (err) {
+      if (isAbortError(err) || signal?.aborted) throw err;
       const msg = err instanceof Error ? err.message : '';
       if (modelThinkingLevel === 'minimal' && /minimal is not supported/i.test(msg)) {
         const fallbackThinking = buildThinkingConfigForModel(targetModel, 'low');
@@ -1174,6 +1586,7 @@ export async function queryGroundedChatClient(params: {
 
     let lastErr: unknown;
     for (const candidateModel of candidates) {
+      throwIfAborted(signal);
       try {
         const json = await tryGenerateForModel(
           candidateModel,
@@ -1184,6 +1597,7 @@ export async function queryGroundedChatClient(params: {
         );
         return { json, modelUsed: candidateModel };
       } catch (err) {
+        if (isAbortError(err) || signal?.aborted) throw err;
         lastErr = err;
         const status = (err as GeminiApiError)?.status;
         const msg = err instanceof Error ? err.message : '';
@@ -1229,64 +1643,36 @@ export async function queryGroundedChatClient(params: {
     hasKeys: boolean,
     allowProxy: boolean
   ) => {
+    throwIfAborted(signal);
     if (hasKeys) {
-      return await executeWithKeyRotation((key) =>
-        callGeminiGenerate(key, targetModel, payload)
+      return await executeWithKeyRotation(
+        (key) => callGeminiGenerate(key, targetModel, payload, signal),
+        { signal }
       );
     }
     if (allowProxy) {
-      return await callGeminiGenerate(PROXY_KEY_SENTINEL, targetModel, payload);
+      return await callGeminiGenerate(PROXY_KEY_SENTINEL, targetModel, payload, signal);
     }
     throw new Error('No key available for agent model');
   };
 
   if (archiveEnabled && archiveMode) {
-    const allStoredKeys = getStoredApiKeys();
-    const usableKeys = allStoredKeys.filter((k) => k.status !== 'invalid');
-    const keyPool = usableKeys.length > 0 ? usableKeys : allStoredKeys;
-    const keyByMask = new Map(keyPool.map((k) => [maskApiKey(k.key), k.key]));
-    const proxyCfg = getArchiveProxyConfig();
-    const hasPasscodeProxy = isArchiveProxyConfigured();
-    const hasWorkerUrl = /^https?:\/\/.+/i.test(proxyCfg.workerUrl);
-    const hasKeyOnlyProxy = hasWorkerUrl && keyPool.length > 0;
-    const proxyReady = hasPasscodeProxy || hasKeyOnlyProxy;
+    const {
+      keyPool,
+      keyByMask,
+      proxyCfg,
+      hasPasscodeProxy,
+      proxyReady,
+      synthesisForcedKey: resolvedSynthesisKey,
+    } = getArchiveExecutionContext();
+    synthesisForcedKey = resolvedSynthesisKey;
 
-    const distilled = extractRetrievalQuery(question);
-    const storeById = new Map(ARCHIVE_SHARD_STORES.map((s) => [s.id, s]));
-
-    let planRequests: Array<CombinedArchiveRequestTarget & { store: ArchiveShardStore }> = [];
-    let combinedNotebookCount = 1;
-
-    if (primaryNotebookId) {
-      const plan = buildCombinedArchivePlan(
-        primaryNotebookId,
-        archiveMode.extraNotebookIds ?? []
-      );
-      combinedNotebookCount = plan.combinedNotebooks.length;
-      planRequests = plan.requests
-        .map((r) => {
-          const st = storeById.get(r.storeId);
-          return st ? { ...r, store: st } : null;
-        })
-        .filter((x): x is CombinedArchiveRequestTarget & { store: ArchiveShardStore } => x !== null);
-    }
-
-    if (planRequests.length === 0) {
-      const rankedStores = selectArchiveStoresForQuery(
-        distilled,
-        archiveMode.modalityFilter,
-        3,
-        archiveMode.storeIds
-      );
-      const fallbackFilter = archiveMode.metadataFilter?.trim() || '';
-      planRequests = rankedStores.map((st) => ({
-        storeId: st.id,
-        metadataFilter: fallbackFilter,
-        notebookIds: [],
-        notebookTitles: [st.region],
-        store: st,
-      }));
-    }
+    const distilled = extractRetrievalQuery(contextualRetrievalQuestion);
+    const { planRequests, combinedNotebookCount } = resolveArchivePlanRequests({
+      primaryNotebookId,
+      archiveMode,
+      distilledQuery: distilled,
+    });
 
     if (combinedNotebookCount > 1) {
       retrievalNoteParts.push(`Combined ${combinedNotebookCount} notebooks`);
@@ -1302,11 +1688,6 @@ export async function queryGroundedChatClient(params: {
       throw new Error(
         `No matching API key or Shared Proxy found for archive.db File Search stores (${neededMasks}). Open "Add Gemini Key" to add your key(s) or enter the Shared Archive Proxy URL + Passcode.`
       );
-    }
-
-    // Determine synthesis routing: prefer user's own local key(s) whenever present & preferred
-    if (hasPasscodeProxy && (keyPool.length === 0 || !proxyCfg.preferOwnKeyForSynthesis)) {
-      synthesisForcedKey = PROXY_KEY_SENTINEL;
     }
 
     const canDirectSingleStoreFs =
@@ -1344,7 +1725,10 @@ export async function queryGroundedChatClient(params: {
       const { json: fsJson, modelUsed: fsModelUsed } = await generateWithResilience(
         {
           systemInstruction: { parts: [{ text: fsSystem }] },
-          contents: [{ role: 'user', parts: [{ text: question }] }],
+          contents: buildMultiTurnConversationContents({
+            history,
+            currentUserPrompt: question,
+          }),
           tools: [
             {
               fileSearch: {
@@ -1373,27 +1757,22 @@ export async function queryGroundedChatClient(params: {
       const retrievedChunkTexts = gmChunks
         .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
         .filter(Boolean);
-      const joinedText = retrievedChunkTexts.join('\n\n');
-      const virtualSource: Source = {
-        id: targetReq.store.id,
-        title: `Archive (${targetReq.notebookTitles.join(' + ')})`,
-        type: 'text',
-        content: joinedText,
-        passages: segmentSourceText(joinedText),
-        customInstructions: '',
-        selected: true,
-        wordCount: joinedText.split(/\s+/).filter(Boolean).length,
-        addedAt: new Date().toISOString(),
-      };
+      const label = targetReq.notebookTitles.join(' + ');
+      const splitVirtualSources = buildVirtualSourcesFromArchiveChunks({
+        chunks: retrievedChunkTexts,
+        storeId: targetReq.store.id,
+        notebookLabel: label,
+        roundLabel: 'FS',
+      });
 
       const allowFsCitations =
         fileSearchCitationsEnabled && (!draftingMode || styleModeCitationsEnabled);
       const fsGrounding =
-        allowFsCitations && virtualSource.passages.length > 0
+        allowFsCitations && splitVirtualSources.length > 0
           ? buildCitationsFromGroundingMetadata(
               fsText,
               fsJson?.candidates?.[0]?.groundingMetadata,
-              [virtualSource]
+              splitVirtualSources
             )
           : { answer: fsText, citations: [] as Citation[] };
 
@@ -1401,22 +1780,17 @@ export async function queryGroundedChatClient(params: {
         answer: fsGrounding.answer,
         insufficientContext: false,
         citations: fsGrounding.citations,
-        usedSourceCount: 1,
+        usedSourceCount: Math.max(1, splitVirtualSources.length),
         retrievalMode: 'file-search',
         passagesUsed: gmChunks.length,
         totalPassages: targetReq.store.reportCount,
         modelUsed: fsModelUsed,
         retrievalNote: retrievalNoteParts.join(' · ') || undefined,
-        retrievedSources: collectCitedSources(fsGrounding.citations, [virtualSource]),
+        retrievedSources: collectCitedSources(fsGrounding.citations, splitVirtualSources),
+        referencedSources: splitVirtualSources.slice(0, 12),
+        followUpQuestions: draftingMode ? buildDraftingFollowUpQuestions(fsGrounding.answer) : undefined,
       };
     }
-
-    // 2-Step Retrieval helper across any combination of notebooks (direct keys + Worker proxy batches of up to 12)
-    const fsRetrieverModels = [
-      'gemini-3-flash-preview',
-      'gemini-3.5-flash-lite',
-      'gemini-2.5-flash',
-    ];
 
     const graderModel =
       effectiveAgentic.agentModel === 'selected'
@@ -1426,180 +1800,30 @@ export async function queryGroundedChatClient(params: {
           : effectiveAgentic.agentModel;
     const rawArchiveChunkPool: string[] = [];
 
-    const executeArchiveRetrievalPass = async (
+    const executeArchiveRetrievalPass = (
       queryText: string,
       topK: number,
       roundLabel: string,
       seenChunkHashes: Set<string>,
       collectRawChunks?: string[]
-    ): Promise<Source[]> => {
-      const localTargets: Array<{
-        req: CombinedArchiveRequestTarget & { store: ArchiveShardStore };
-        ownerKey: string;
-      }> = [];
-      const proxyTargets: Array<CombinedArchiveRequestTarget & { store: ArchiveShardStore }> = [];
+    ): Promise<Source[]> =>
+      executeArchiveFileSearchTargets({
+        runnableRequests,
+        keyByMask,
+        proxyCfg,
+        proxyReady,
+        queryText,
+        topK,
+        roundLabel,
+        seenChunkHashes,
+        collectRawChunks,
+        signal,
+      });
 
-      for (const req of runnableRequests) {
-        const ownerKey = keyByMask.get(req.store.keyMask);
-        if (ownerKey) {
-          localTargets.push({ req, ownerKey });
-        } else if (proxyReady) {
-          proxyTargets.push(req);
-        }
-      }
-
-      const localPromise = Promise.all(
-        localTargets.map(async ({ req, ownerKey }, idx) => {
-          const filter = req.metadataFilter?.trim() || undefined;
-          for (const rModel of fsRetrieverModels) {
-            try {
-              const body: Record<string, unknown> = {
-                contents: [{ role: 'user', parts: [{ text: queryText }] }],
-                tools: [
-                  {
-                    fileSearch: {
-                      fileSearchStoreNames: [req.store.storeName],
-                      topK,
-                      ...(filter ? { metadataFilter: filter } : {}),
-                    },
-                  },
-                ],
-                generationConfig: {
-                  thinkingConfig: buildThinkingConfigForModel(rModel, 'minimal'),
-                },
-              };
-              const resJson = await callGeminiGenerate(ownerKey, rModel, body);
-              const gm = resJson?.candidates?.[0]?.groundingMetadata;
-              const rawChunks = Array.isArray(gm?.groundingChunks)
-                ? gm.groundingChunks
-                    .map((c: any) => (c?.retrievedContext?.text ?? '').trim())
-                    .filter(Boolean)
-                : [];
-              const deduped = rawChunks.filter((txt: string) => {
-                const h = simpleHash(txt.slice(0, 260));
-                if (seenChunkHashes.has(h)) return false;
-                seenChunkHashes.add(h);
-                if (collectRawChunks) collectRawChunks.push(txt);
-                return true;
-              });
-              const summaryTxt = extractResponseText(resJson);
-              const combined =
-                deduped.length > 0
-                  ? deduped.join('\n\n')
-                  : seenChunkHashes.size === 0
-                    ? summaryTxt
-                    : '';
-              if (!combined.trim()) return null;
-              const label =
-                req.notebookTitles.length > 0 ? req.notebookTitles.join(' + ') : req.store.region;
-              return {
-                id: `${req.storeId}_${roundLabel}_${idx}`,
-                title: `Archive · ${label} (${roundLabel})`,
-                type: 'text' as const,
-                content: combined,
-                passages: segmentSourceText(combined),
-                customInstructions: '',
-                selected: true,
-                wordCount: combined.split(/\s+/).length,
-                addedAt: new Date().toISOString(),
-              } satisfies Source;
-            } catch {
-              // Try next retriever model
-            }
-          }
-          return null;
-        })
-      );
-
-      const proxyPromise: Promise<Array<Source | null>> =
-        proxyTargets.length > 0 && proxyReady
-          ? (async () => {
-              const batches: Array<typeof proxyTargets> = [];
-              for (let i = 0; i < proxyTargets.length; i += 12) {
-                batches.push(proxyTargets.slice(i, i + 12));
-              }
-              const batchResults = await Promise.all(
-                batches.map(async (batch, bIdx) => {
-                  const reqHeaders: Record<string, string> = {
-                    'Content-Type': 'application/json',
-                    'X-Archive-Client': 'sourcenotebook-key-only',
-                  };
-                  if (proxyCfg.passcode) {
-                    reqHeaders['X-Archive-Passcode'] = proxyCfg.passcode;
-                  }
-                  const res = await fetch(`${proxyCfg.workerUrl}/archive-retrieve`, {
-                    method: 'POST',
-                    headers: reqHeaders,
-                    body: JSON.stringify({
-                      requests: batch.map((target) => ({
-                        storeId: target.store.id,
-                        keyMask: target.store.keyMask,
-                        storeName: target.store.storeName,
-                        query: queryText,
-                        topK,
-                        ...(target.metadataFilter?.trim()
-                          ? { metadataFilter: target.metadataFilter.trim() }
-                          : {}),
-                      })),
-                    }),
-                  });
-                  const json = await res.json().catch(() => ({}));
-                  if (!res.ok) {
-                    throw new Error(
-                      json.error?.message ||
-                        `Shared Archive Proxy error (HTTP ${res.status}). Check Worker URL and passcode.`
-                    );
-                  }
-                  const items: any[] = Array.isArray(json.results) ? json.results : [];
-                  return items
-                    .map((item, idx): Source | null => {
-                      const target = batch[idx];
-                      if (!target) return null;
-                      const chunks: string[] = Array.isArray(item.chunks) ? item.chunks : [];
-                      const deduped = chunks.filter((txt) => {
-                        const clean = txt.trim();
-                        if (!clean) return false;
-                        const h = simpleHash(clean.slice(0, 260));
-                        if (seenChunkHashes.has(h)) return false;
-                        seenChunkHashes.add(h);
-                        if (collectRawChunks) collectRawChunks.push(clean);
-                        return true;
-                      });
-                      const combined =
-                        deduped.length > 0
-                          ? deduped.join('\n\n')
-                          : seenChunkHashes.size === 0
-                            ? String(item.summaryText || '')
-                            : '';
-                      if (!combined.trim()) return null;
-                      const label =
-                        target.notebookTitles.length > 0
-                          ? target.notebookTitles.join(' + ')
-                          : target.store.region;
-                      return {
-                        id: `${target.store.id}_${roundLabel}_${bIdx}_${idx}`,
-                        title: `Archive · ${label} (${roundLabel})`,
-                        type: 'text',
-                        content: combined,
-                        passages: segmentSourceText(combined),
-                        customInstructions: '',
-                        selected: true,
-                        wordCount: combined.split(/\s+/).length,
-                        addedAt: new Date().toISOString(),
-                      };
-                    })
-                    .filter((x): x is Source => x !== null);
-                })
-              );
-              return batchResults.flat();
-            })()
-          : Promise.resolve([] as Source[]);
-
-      const [localRes, proxyRes] = await Promise.all([localPromise, proxyPromise]);
-      return [...localRes, ...proxyRes].filter((s): s is Source => s !== null);
-    };
-
-    const decomposed = decomposeClinicalFindings(question, retrievalParams.maxSubQueries);
+    const decomposed = decomposeClinicalFindings(
+      contextualRetrievalQuestion,
+      retrievalParams.maxSubQueries
+    );
     const fsRetrievalQuery = [
       'Retrieve representative verbatim sample radiology reports, section layouts, normal negatives, and clinical phrasings matching these findings:',
       ...decomposed.slice(0, 14).map((line, i) => `${i + 1}. ${line}`),
@@ -1927,11 +2151,14 @@ export async function queryGroundedChatClient(params: {
       const { json: fsJson, modelUsed: fsModelUsed } = await generateWithResilience(
         {
           systemInstruction: { parts: [{ text: fsSystem }] },
-          contents: [{ role: 'user', parts: [{ text: question }] }],
+          contents: buildMultiTurnConversationContents({
+            history,
+            currentUserPrompt: question,
+          }),
           tools: [
             {
               fileSearch: {
-                fileSearchStoreNames: storeInfo.storeNames,
+                fileSearchStoreNames: [storeInfo.storeNames[0], ...storeInfo.storeNames.slice(1)],
                 topK: retrievalParams.fileSearchTopK,
               },
             },
@@ -1986,7 +2213,7 @@ export async function queryGroundedChatClient(params: {
 
   if (totalSelectedChars > effectiveBypassChars || forceHybridFusion) {
     const multiPre = preFilterMultiFindingCandidates({
-      query: question,
+      query: contextualRetrievalQuestion,
       sources: combinedSources,
       maxCandidates: Math.max(retrievalParams.maxCandidates, forceHybridFusion ? 140 : 80),
       maxSubQueries: retrievalParams.maxSubQueries,
@@ -2004,13 +2231,14 @@ export async function queryGroundedChatClient(params: {
           ...multiPre.subQueries,
           ...multiPre.candidates.map((c) => `${c.sourceTitle}\n${c.passage.text}`),
         ];
-        const allVectors = await embedTextsWithCacheClient(textsToEmbed);
+        const allVectors = await embedTextsWithCacheClient(textsToEmbed, { signal });
         subQueryEmbeddings = allVectors.slice(0, multiPre.subQueries.length);
         for (let i = 0; i < multiPre.candidates.length; i++) {
           const vec = allVectors[multiPre.subQueries.length + i];
           if (vec) passageEmbeddings.set(multiPre.candidates[i].key, vec);
         }
-      } catch {
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) throw err;
         // Graceful fallback to multi-finding lexical RRF
       }
 
@@ -2029,7 +2257,7 @@ export async function queryGroundedChatClient(params: {
       const passageEmbeddings = new Map<string, number[]>();
       try {
         const { candidates, distilledQuery } = preFilterLexicalCandidates({
-          query: question,
+          query: contextualRetrievalQuestion,
           sources: combinedSources,
           maxCandidates: Math.max(retrievalParams.maxCandidates, forceHybridFusion ? 140 : 80),
         });
@@ -2037,18 +2265,19 @@ export async function queryGroundedChatClient(params: {
           distilledQuery,
           ...candidates.map((c) => `${c.sourceTitle}\n${c.passage.text}`),
         ];
-        const allVectors = await embedTextsWithCacheClient(textsToEmbed);
+        const allVectors = await embedTextsWithCacheClient(textsToEmbed, { signal });
         queryEmbedding = allVectors[0];
         for (let i = 0; i < candidates.length; i++) {
           const vec = allVectors[i + 1];
           if (vec) passageEmbeddings.set(candidates[i].key, vec);
         }
-      } catch {
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) throw err;
         // Graceful fallback to lexical RRF
       }
 
       selection = selectGroundedPassages({
-        query: question,
+        query: contextualRetrievalQuestion,
         sources: combinedSources,
         queryEmbedding,
         passageEmbeddings,
@@ -2064,7 +2293,7 @@ export async function queryGroundedChatClient(params: {
     }
   } else {
     selection = selectGroundedPassages({
-      query: question,
+      query: contextualRetrievalQuestion,
       sources: combinedSources,
       charBudget: effectiveBypassChars,
     });
@@ -2096,7 +2325,7 @@ export async function queryGroundedChatClient(params: {
       const rerankPrompt = [
         'You are a RankGPT Listwise Radiology Reranker.',
         'Order the most clinically useful sample reports FIRST and exclude off-topic or pure negative hits unless needed as normal templates.',
-        `USER QUERY:\n${extractRetrievalQuery(question).slice(0, 1400)}`,
+        `USER QUERY:\n${extractRetrievalQuery(contextualRetrievalQuestion).slice(0, 1400)}`,
         '',
         'CANDIDATE PASSAGES:',
         listBlock,
@@ -2157,13 +2386,7 @@ export async function queryGroundedChatClient(params: {
   }
 
   const sourceContextBlock = buildSourceContextBlock(selection.filteredSources);
-  const historyText =
-    history.length > 0
-      ? history
-          .slice(-8)
-          .map((turn) => `${turn.role === 'user' ? 'USER' : 'ASSISTANT'}: ${turn.content}`)
-          .join('\n\n')
-      : 'None (start of conversation).';
+  const referencedSourcesSample = selection.filteredSources.slice(0, 12);
 
   if (draftingMode) {
     const lengthInstruction =
@@ -2197,24 +2420,26 @@ export async function queryGroundedChatClient(params: {
       'RETRIEVED REFERENCE SAMPLES FROM SELECTED SOURCES:',
       sourceContextBlock,
       '',
-      'RECENT CONVERSATION HISTORY:',
-      historyText,
-      '',
       'USER REQUEST:',
       question,
       ...(styleModeCitationsEnabled
         ? [
             '',
-            'Return a JSON object with "answer", "insufficientContext", and "citations". Put your full formatted output in "answer" with [1], [2] markers and match exact sourceId, passageId, and verbatim exactQuote from RETRIEVED REFERENCE SAMPLES above.',
+            'Return a JSON object with "answer", "insufficientContext", "citations", and optional "followUpQuestions" (2-3 concise follow-up questions). Put your full formatted output in "answer" with [1], [2] markers and match exact sourceId, passageId, and verbatim exactQuote from RETRIEVED REFERENCE SAMPLES above.',
           ]
         : []),
     ].join('\n');
+
+    const contentsPayload = buildMultiTurnConversationContents({
+      history,
+      currentUserPrompt: userPrompt,
+    });
 
     if (styleModeCitationsEnabled) {
       const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
         {
           systemInstruction: { parts: [{ text: systemInstructionText }] },
-          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          contents: contentsPayload,
         },
         {
           responseMimeType: 'application/json',
@@ -2244,6 +2469,10 @@ export async function queryGroundedChatClient(params: {
                   required: ['index', 'sourceId', 'passageId', 'exactQuote'],
                 },
               },
+              followUpQuestions: {
+                type: 'ARRAY',
+                items: { type: 'STRING' },
+              },
             },
             required: ['answer', 'insufficientContext', 'citations'],
           },
@@ -2262,6 +2491,7 @@ export async function queryGroundedChatClient(params: {
         answer?: string;
         insufficientContext?: boolean;
         citations?: Citation[];
+        followUpQuestions?: string[];
       };
       try {
         parsed = JSON.parse(rawCandidateText);
@@ -2272,9 +2502,17 @@ export async function queryGroundedChatClient(params: {
       const verifiedCitations = Array.isArray(parsed.citations)
         ? verifyAndAlignCitations(parsed.citations, combinedSources)
         : [];
+      const cleanAnswer = (parsed.answer ?? '').trim();
+      const followUps =
+        Array.isArray(parsed.followUpQuestions) && parsed.followUpQuestions.length > 0
+          ? parsed.followUpQuestions
+              .map((q) => String(q).trim())
+              .filter(Boolean)
+              .slice(0, 3)
+          : buildDraftingFollowUpQuestions(cleanAnswer);
 
       return {
-        answer: (parsed.answer ?? '').trim(),
+        answer: cleanAnswer,
         insufficientContext: Boolean(parsed.insufficientContext),
         citations: verifiedCitations,
         usedSourceCount: combinedSources.length,
@@ -2284,13 +2522,15 @@ export async function queryGroundedChatClient(params: {
         modelUsed: actualModelUsed,
         retrievalNote: retrievalNoteParts.join(' · ') || undefined,
         retrievedSources: collectCitedSources(verifiedCitations, combinedSources),
+        referencedSources: referencedSourcesSample,
+        followUpQuestions: followUps,
       };
     }
 
     const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
       {
         systemInstruction: { parts: [{ text: systemInstructionText }] },
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        contents: contentsPayload,
       },
       {},
       synthesisForcedKey
@@ -2359,16 +2599,10 @@ export async function queryGroundedChatClient(params: {
           const repairRes = await generateWithResilience(
             {
               systemInstruction: { parts: [{ text: systemInstructionText }] },
-              contents: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: `${userPrompt}\n\nPREVIOUS DRAFT HAD THIS GAP: ${parsedCheck.gapNote}\n\nRegenerate the complete polished response fixing this gap strictly.`,
-                    },
-                  ],
-                },
-              ],
+              contents: buildMultiTurnConversationContents({
+                history,
+                currentUserPrompt: `${userPrompt}\n\nPREVIOUS DRAFT HAD THIS GAP: ${parsedCheck.gapNote}\n\nRegenerate the complete polished response fixing this gap strictly.`,
+              }),
             },
             {},
             synthesisForcedKey
@@ -2381,7 +2615,8 @@ export async function queryGroundedChatClient(params: {
         } else {
           retrievalNoteParts.push('Self-RAG verified');
         }
-      } catch {
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) throw err;
         // Non-fatal: return verified Round 1 draft
       }
     }
@@ -2396,6 +2631,8 @@ export async function queryGroundedChatClient(params: {
       totalPassages: selection.totalPassages,
       modelUsed: actualModelUsed,
       retrievalNote: retrievalNoteParts.join(' · ') || undefined,
+      referencedSources: referencedSourcesSample,
+      followUpQuestions: buildDraftingFollowUpQuestions(answerText),
     };
   }
 
@@ -2408,19 +2645,19 @@ export async function queryGroundedChatClient(params: {
     'SELECTED SOURCES:',
     sourceContextBlock,
     '',
-    'RECENT CONVERSATION HISTORY:',
-    historyText,
-    '',
     'CURRENT USER QUESTION:',
     question,
     '',
-    'Return a JSON object with "answer", "insufficientContext", and "citations". Cite every factual statement inline with [1], [2], etc., matching exact sourceId, passageId, and verbatim exactQuote from the SELECTED SOURCES above.',
+    'Return a JSON object with "answer", "insufficientContext", "citations", and optional "followUpQuestions" (2-3 short grounded follow-up questions). Cite every factual statement inline with [1], [2], etc., matching exact sourceId, passageId, and verbatim exactQuote from the SELECTED SOURCES above.',
   ].join('\n');
 
   const { json: responseJson, modelUsed: actualModelUsed } = await generateWithResilience(
     {
       systemInstruction: { parts: [{ text: systemInstructionText }] },
-      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      contents: buildMultiTurnConversationContents({
+        history,
+        currentUserPrompt: userPrompt,
+      }),
     },
     {
       responseMimeType: 'application/json',
@@ -2469,6 +2706,11 @@ export async function queryGroundedChatClient(params: {
               required: ['index', 'sourceId', 'passageId', 'exactQuote'],
             },
           },
+          followUpQuestions: {
+            type: 'ARRAY',
+            description: '2 to 3 concise follow-up questions grounded in the sources.',
+            items: { type: 'STRING' },
+          },
         },
         required: ['answer', 'insufficientContext', 'citations'],
       },
@@ -2488,6 +2730,7 @@ export async function queryGroundedChatClient(params: {
     answer?: string;
     insufficientContext?: boolean;
     citations?: Citation[];
+    followUpQuestions?: string[];
   };
 
   try {
@@ -2500,6 +2743,8 @@ export async function queryGroundedChatClient(params: {
     ? verifyAndAlignCitations(parsed.citations, combinedSources)
     : [];
 
+  const citedSourcesList = collectCitedSources(verifiedCitations, combinedSources);
+
   return {
     answer: (parsed.answer ?? '').trim(),
     insufficientContext: Boolean(parsed.insufficientContext),
@@ -2510,19 +2755,140 @@ export async function queryGroundedChatClient(params: {
     totalPassages: selection.totalPassages,
     modelUsed: actualModelUsed,
     retrievalNote: retrievalNoteParts.join(' · ') || undefined,
-    retrievedSources: collectCitedSources(verifiedCitations, combinedSources),
+    retrievedSources: citedSourcesList,
+    referencedSources:
+      citedSourcesList.length > 0 ? citedSourcesList : referencedSourcesSample,
+    followUpQuestions: Array.isArray(parsed.followUpQuestions)
+      ? parsed.followUpQuestions
+          .map((q) => String(q).trim())
+          .filter(Boolean)
+          .slice(0, 3)
+      : undefined,
   };
 }
 
+function getArchiveExecutionContext() {
+  const allStoredKeys = getStoredApiKeys();
+  const usableKeys = allStoredKeys.filter((k) => k.status !== 'invalid');
+  const keyPool = usableKeys.length > 0 ? usableKeys : allStoredKeys;
+  const keyByMask = new Map(keyPool.map((k) => [maskApiKey(k.key), k.key]));
+  const proxyCfg = getArchiveProxyConfig();
+  const hasPasscodeProxy = isArchiveProxyConfigured();
+  const hasWorkerUrl = /^https?:\/\/.+/i.test(proxyCfg.workerUrl);
+  const hasKeyOnlyProxy = hasWorkerUrl && keyPool.length > 0;
+  const proxyReady = hasPasscodeProxy || hasKeyOnlyProxy;
+  const synthesisForcedKey =
+    hasPasscodeProxy && (keyPool.length === 0 || !proxyCfg.preferOwnKeyForSynthesis)
+      ? PROXY_KEY_SENTINEL
+      : undefined;
+  return {
+    keyPool,
+    keyByMask,
+    proxyCfg,
+    hasPasscodeProxy,
+    proxyReady,
+    synthesisForcedKey,
+  };
+}
+
+const MAX_ARCHIVE_SEARCH_CACHE = 40;
+const archiveSearchCache = new Map<string, ArchiveSearchHit[]>();
+
 /**
- * Builds Source Guide (2-sentence summary + 3-5 key topics)
+ * Direct NotebookLM-style (`ASU5Oe`) archive chunk/report search for the Sources sidebar,
+ * without running a full synthesis chat turn.
  */
-export async function generateSourceGuideClient(source: Source): Promise<{
+export async function searchArchivePassagesClient(params: {
+  query: string;
+  primaryNotebookId: string;
+  extraNotebookIds?: string[];
+  archiveMode?: ArchiveModeConfig;
+  topK?: number;
+  signal?: AbortSignal;
+}): Promise<ArchiveSearchHit[]> {
+  const cleanQuery = params.query.trim();
+  if (cleanQuery.length < 3) {
+    return [];
+  }
+  throwIfAborted(params.signal);
+
+  const extraIds = [...(params.extraNotebookIds ?? [])].sort();
+  const cacheKey = `${params.primaryNotebookId}:${extraIds.join(',')}:${cleanQuery.toLowerCase()}`;
+  const cached = archiveSearchCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const { keyByMask, proxyCfg, proxyReady } = getArchiveExecutionContext();
+  const { planRequests } = resolveArchivePlanRequests({
+    primaryNotebookId: params.primaryNotebookId,
+    archiveMode: {
+      enabled: true,
+      modalityFilter: params.archiveMode?.modalityFilter ?? 'auto',
+      storeIds: params.archiveMode?.storeIds,
+      metadataFilter: params.archiveMode?.metadataFilter,
+      extraNotebookIds: extraIds,
+    },
+    distilledQuery: cleanQuery,
+  });
+
+  const runnableRequests = planRequests.filter(
+    (r) => keyByMask.has(r.store.keyMask) || proxyReady
+  );
+  if (runnableRequests.length === 0) {
+    throw new Error(
+      'Add a Gemini API key or connect the Shared Archive Proxy to search archive reports.'
+    );
+  }
+
+  const sources = await executeArchiveFileSearchTargets({
+    runnableRequests,
+    keyByMask,
+    proxyCfg,
+    proxyReady,
+    queryText: `Retrieve verbatim sample radiology reports matching: ${cleanQuery}`,
+    topK: Math.max(4, Math.min(24, params.topK ?? 12)),
+    roundLabel: 'Search',
+    seenChunkHashes: new Set<string>(),
+    signal: params.signal,
+  });
+
+  const hits: ArchiveSearchHit[] = sources.map((src) => {
+    const storeId = src.id.split('_Search_')[0] || src.id;
+    const bracketMatch = src.title.match(/\[([^\]]+)\]\s*$/);
+    const notebookTitle = bracketMatch ? bracketMatch[1] : src.title;
+    return {
+      id: src.id,
+      title: src.title,
+      snippet: src.content.replace(/\s+/g, ' ').trim().slice(0, 220),
+      fullText: src.content,
+      storeId,
+      notebookTitle,
+      source: src,
+    };
+  });
+
+  if (archiveSearchCache.size >= MAX_ARCHIVE_SEARCH_CACHE) {
+    const oldest = archiveSearchCache.keys().next().value;
+    if (oldest) archiveSearchCache.delete(oldest);
+  }
+  archiveSearchCache.set(cacheKey, hits);
+  return hits;
+}
+
+/**
+ * Builds Source Guide (2-sentence summary + 3-5 key topics) with model fallback resilience.
+ */
+export async function generateSourceGuideClient(
+  source: Source,
+  options?: { signal?: AbortSignal }
+): Promise<{
   summary: string;
   keyTopics: string[];
 }> {
   const modelToUse = getSelectedModel();
   const excerpt = source.content.slice(0, 45000);
+  const { synthesisForcedKey } = getArchiveExecutionContext();
 
   const payload = {
     systemInstruction: {
@@ -2565,8 +2931,12 @@ export async function generateSourceGuideClient(source: Source): Promise<{
     },
   };
 
-  const responseJson = await executeWithKeyRotation(async (key) => {
-    return await callGeminiGenerate(key, modelToUse, payload);
+  const { json: responseJson } = await callGeminiWithModelFallback({
+    primaryModel: modelToUse,
+    payload,
+    thinkingLevel: 'minimal',
+    forcedKey: synthesisForcedKey,
+    signal: options?.signal,
   });
 
   const rawText = extractResponseText(responseJson) || '{}';
@@ -2581,19 +2951,64 @@ export async function generateSourceGuideClient(source: Source): Promise<{
 }
 
 /**
- * Builds Notebook Overview Summary and 3 suggested questions
+ * Builds Notebook Overview Summary and 3 suggested questions.
+ * Supports both local selected sources and Archive File Search notebooks (sampling representative chunks).
  */
-export async function generateNotebookSummaryClient(sources: Source[]): Promise<{
+export async function generateNotebookSummaryClient(
+  sources: Source[],
+  options?: {
+    archiveMode?: ArchiveModeConfig;
+    primaryNotebookId?: string;
+    notebookTitle?: string;
+    signal?: AbortSignal;
+  }
+): Promise<{
   summary: string;
   suggestedQuestions: string[];
 }> {
   const selectedSources = sources.filter((s) => s.selected);
-  if (selectedSources.length === 0) {
+  const archiveEnabled = Boolean(options?.archiveMode?.enabled);
+  if (selectedSources.length === 0 && !archiveEnabled) {
     return { summary: '', suggestedQuestions: [] };
   }
 
+  const { keyByMask, proxyCfg, proxyReady, synthesisForcedKey } =
+    getArchiveExecutionContext();
+
+  let effectiveSources = selectedSources;
+  if (effectiveSources.length === 0 && archiveEnabled && options?.archiveMode) {
+    const { planRequests } = resolveArchivePlanRequests({
+      primaryNotebookId: options.primaryNotebookId,
+      archiveMode: options.archiveMode,
+      distilledQuery: options.notebookTitle || 'radiology report findings impression',
+    });
+    const runnableRequests = planRequests
+      .filter((r) => keyByMask.has(r.store.keyMask) || proxyReady)
+      .slice(0, 2);
+
+    if (runnableRequests.length === 0) {
+      return { summary: '', suggestedQuestions: [] };
+    }
+
+    effectiveSources = await executeArchiveFileSearchTargets({
+      runnableRequests,
+      keyByMask,
+      proxyCfg,
+      proxyReady,
+      queryText: `Representative sample reports, common pathologies, anatomical structures, and standard report impressions for ${options.notebookTitle || 'this radiology archive'}`,
+      topK: 10,
+      roundLabel: 'Overview',
+      seenChunkHashes: new Set<string>(),
+      signal: options.signal,
+    });
+    if (effectiveSources.length === 0) {
+      return { summary: '', suggestedQuestions: [] };
+    }
+  }
+
   const modelToUse = getSelectedModel();
-  const contextBlock = buildSourceContextBlock(selectedSources).slice(0, 60000);
+  const contextBlock = buildSourceContextBlock(effectiveSources).slice(0, 60000);
+  const isArchiveOverview = selectedSources.length === 0 && archiveEnabled;
 
   const payload = {
     systemInstruction: {
@@ -2609,9 +3024,11 @@ export async function generateNotebookSummaryClient(sources: Source[]): Promise<
         parts: [
           {
             text: [
-              'Based strictly on the following sources, write:',
-              '1) A concise, factual 2-3 sentence notebook overview summarizing what these sources cover.',
-              '2) Exactly 3 specific, directly answerable questions a researcher would ask about these sources.',
+              `Based strictly on the following ${isArchiveOverview ? `${options?.notebookTitle || 'archive'} sample reports` : 'sources'}, write:`,
+              '1) A concise, factual 2-3 sentence notebook overview summarizing what these reports/sources cover.',
+              isArchiveOverview
+                ? '2) Exactly 3 concise clinical findings prompts (1 line each, mimicking a radiology resident entering raw findings for report drafting) grounded in the pathologies seen in these samples.'
+                : '2) Exactly 3 specific, directly answerable questions a researcher would ask about these sources.',
               '',
               contextBlock,
             ].join('\n'),
@@ -2635,8 +3052,12 @@ export async function generateNotebookSummaryClient(sources: Source[]): Promise<
     },
   };
 
-  const responseJson = await executeWithKeyRotation(async (key) => {
-    return await callGeminiGenerate(key, modelToUse, payload);
+  const { json: responseJson } = await callGeminiWithModelFallback({
+    primaryModel: modelToUse,
+    payload,
+    thinkingLevel: 'minimal',
+    forcedKey: synthesisForcedKey,
+    signal: options?.signal,
   });
 
   const rawText = extractResponseText(responseJson) || '{}';
